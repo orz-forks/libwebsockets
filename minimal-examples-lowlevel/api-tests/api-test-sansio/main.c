@@ -2678,7 +2678,8 @@ h2c_upgrade_half(struct lws_context *cx, struct lws_vhost *vh)
  * "Oversized headers", and the connection goes on.  The rest of the block
  * is still decoded, which keeps the connection's hpack state in step: a
  * field it put in the dynamic table, before the ah filled or after, is there
- * for later requests with its value, as it is in the peer's table.
+ * for later requests with its value, as it is in the peer's table.  So is a
+ * custom header however long its name is.
  */
 static int
 h2_oversized_half(struct lws_context *cx, struct lws_vhost *vh)
@@ -2715,8 +2716,9 @@ h2_oversized_half(struct lws_context *cx, struct lws_vhost *vh)
 	/*
 	 * sid 1: GET / with :authority entered in the dynamic table, then
 	 * 5000 bytes of user-agent and referer, not indexed, that the 4096
-	 * byte ah cannot hold, then accept, entered in the dynamic table
-	 * after the ah filled.  The table is then accept (62), :authority (63)
+	 * byte ah cannot hold, then accept and a custom header with a name of
+	 * 100, entered in the dynamic table after the ah filled.  The table is
+	 * then the custom header (62), accept (63), :authority (64)
 	 */
 	p = blk;
 	*p++ = 0x82; /* :method GET */
@@ -2730,6 +2732,9 @@ h2_oversized_half(struct lws_context *cx, struct lws_vhost *vh)
 	p = hp_str(p, NULL, 2000, 'r');
 	p = hp_int(p, 0x40, 6, 19); /* accept, incremental */
 	p = hp_str(p, "x", 1, 0);
+	*p++ = 0x40; /* literal name, incremental */
+	p = hp_str(p, NULL, 100, 'n');
+	p = hp_str(p, "x", 1, 0);
 	n = h2_headers(fr, 1, blk, p);
 	feed(cx, &tp, fr, n);
 	if (!find_bytes(tp.tx, tp.tx_len, "Oversized headers")) {
@@ -2738,13 +2743,14 @@ h2_oversized_half(struct lws_context *cx, struct lws_vhost *vh)
 		return 1;
 	}
 
-	/* sid 3: GET / referring to accept, entered after the ah filled */
+	/* sid 3: GET / referring to the two entered after the ah filled */
 	p = blk;
 	*p++ = 0x82;
 	*p++ = 0x86;
 	*p++ = 0x84;
-	*p++ = 0x80 | 63; /* :authority */
-	*p++ = 0x80 | 62; /* accept */
+	*p++ = 0x80 | 64; /* :authority */
+	*p++ = 0x80 | 63; /* accept */
+	*p++ = 0x80 | 62; /* the custom header */
 	n = h2_headers(fr, 3, blk, p);
 	feed(cx, &tp, fr, n);
 	if (tp.closed || tp.shutdown ||
@@ -2760,7 +2766,7 @@ h2_oversized_half(struct lws_context *cx, struct lws_vhost *vh)
 	*p++ = 0x82;
 	*p++ = 0x86;
 	*p++ = 0x84;
-	*p++ = 0x80 | 63; /* :authority */
+	*p++ = 0x80 | 64; /* :authority */
 	n = h2_headers(fr, 5, blk, p);
 	feed(cx, &tp, fr, n);
 	if (tp.closed || tp.shutdown ||

@@ -456,27 +456,37 @@ lws_hpack_dyn_val_release(struct lws_h2_netconn *h2n)
 	h2n->dyn_val_on = 0;
 }
 
-static int
-lws_hpack_dyn_val_start(struct lws_h2_netconn *h2n)
+/*
+ * The most bytes to collect of the string whose hpack_len we just had: all it
+ * can decode to, up to what fits in the table
+ */
+static uint16_t
+lws_hpack_dyn_str_max(const struct lws_h2_netconn *h2n)
 {
 	uint32_t max = h2n->hpack_dyn_table.virtual_payload_max;
 	uint64_t bound = h2n->hpack_len;
 
-	lws_hpack_dyn_val_release(h2n);
-
 	/* a huffman code is at least 5 bits */
 	if (h2n->huff)
 		bound = (bound * 8) / 5;
-	if (max > 0xffff) /* hpack_dt_entry value_len */
+	if (max > 0xffff) /* hpack_dt_entry name_len, value_len */
 		max = 0xffff;
-	if (bound < max)
-		max = (uint32_t)bound;
 
-	h2n->dyn_val = lws_malloc(max + 1, "hpack dyn val");
+	return (uint16_t)(bound < max ? bound : max);
+}
+
+static int
+lws_hpack_dyn_val_start(struct lws_h2_netconn *h2n)
+{
+	uint16_t max = lws_hpack_dyn_str_max(h2n);
+
+	lws_hpack_dyn_val_release(h2n);
+
+	h2n->dyn_val = lws_malloc(max + 1u, "hpack dyn val");
 	if (!h2n->dyn_val)
 		return 1;
 
-	h2n->dyn_val_max = (uint16_t)max;
+	h2n->dyn_val_max = max;
 	h2n->dyn_val_len = 0;
 	h2n->dyn_val_lost = 0;
 	h2n->dyn_val_on = 1;
@@ -501,12 +511,40 @@ lws_dynamic_token_insert(struct lws *wsi, int hdr_len, int lws_hdr_index,
 			 const char *name, size_t nlen, const char *arg,
 			 size_t len);
 
-/* a literal name's byte in a block decoded without storing */
+/*
+ * In a block decoded without storing, the name of a field being added to the
+ * table is collected as well as its value.  However long it is, if it fits in
+ * the table the peer may refer to it from then on.
+ */
+
+static void
+lws_hpack_sink_name_release(struct lws_h2_netconn *h2n)
+{
+	if (h2n->sink_name)
+		lws_free_set_NULL(h2n->sink_name);
+	h2n->sink_name_len = 0;
+	h2n->sink_name_lost = 1;
+}
+
+static int
+lws_hpack_sink_name_start(struct lws_h2_netconn *h2n, uint16_t max)
+{
+	lws_hpack_sink_name_release(h2n);
+
+	h2n->sink_name = lws_malloc(max + 1u, "hpack sink name");
+	if (!h2n->sink_name)
+		return 1;
+
+	h2n->sink_name_max = max;
+	h2n->sink_name_lost = 0;
+
+	return 0;
+}
 
 static void
 lws_hpack_sink_name_char(struct lws_h2_netconn *h2n, uint8_t c)
 {
-	if (h2n->sink_name_len >= sizeof(h2n->sink_name)) {
+	if (h2n->sink_name_len >= h2n->sink_name_max) {
 		h2n->sink_name_lost = 1;
 		return;
 	}
@@ -529,8 +567,8 @@ lws_hpack_sink_name_tok(struct lws_h2_netconn *h2n)
 	if (h2n->sink_name_lost)
 #if defined(LWS_WITH_CUSTOM_HEADERS)
 		/*
-		 * Too long for sink_name, so no header lws knows... but it
-		 * may be a custom header we can't keep the name of
+		 * Only part of the name was collected: the block stopped being
+		 * stored in the middle of it, or it is too big for the table
 		 */
 		return LWS_HPACK_LOST_ENTRY;
 #else
@@ -1334,8 +1372,9 @@ lws_h2_hpack_sink_destroy(struct lws *wsi)
 	if (wsi->h2.h2n->hpack_sink)
 		lws_free_set_NULL(wsi->h2.h2n->hpack_sink);
 
-	/* a connection that died partway through a :path value */
+	/* a connection that died partway through a field */
 	lws_hpack_dyn_val_release(wsi->h2.h2n);
+	lws_hpack_sink_name_release(wsi->h2.h2n);
 }
 
 #if defined(LWS_WITH_CUSTOM_HEADERS)
@@ -1381,11 +1420,13 @@ lws_hpack_unk_from_table(struct lws *wsi, struct lws_h2_netconn *h2n, int idx,
 		h2n->hpack_hdr_len = e->hdr_len;
 		h2n->custom_name = 1;
 		/* ... for which a block we don't store keeps the name here */
-		h2n->sink_name_lost = e->name_len > sizeof(h2n->sink_name);
-		h2n->sink_name_len = 0;
-		if (!h2n->sink_name_lost) {
+		if (h2n->hpack_type == HPKT_INDEXED_HDR_6_VALUE_INCR) {
+			if (lws_hpack_sink_name_start(h2n, e->name_len))
+				return lws_h2_goaway(lws_get_network_wsi(wsi),
+						     H2_ERR_INTERNAL_ERROR,
+						     "OOM");
 			memcpy(h2n->sink_name, e->value, e->name_len);
-			h2n->sink_name_len = (uint8_t)e->name_len;
+			h2n->sink_name_len = e->name_len;
 		}
 	}
 
@@ -1955,14 +1996,25 @@ int lws_hpack_interpret(struct lws *wsi, unsigned char c)
 						if (lws_h2_hdrs_oversize(wsi))
 							return 1;
 						ah = h2n->hpack_sink;
-						break;
+					} else {
+						ah->unk_pos = ah->pos;
+						for (n = 0; n < UHO_NAME; n++)
+							ah->data[ah->pos++] = 0;
 					}
-					ah->unk_pos = ah->pos;
-					for (n = 0; n < UHO_NAME; n++)
-						ah->data[ah->pos++] = 0;
 				}
 			}
 #endif
+			if (!h2n->value) {
+				lws_hpack_sink_name_release(h2n);
+				if (h2n->hpack_type ==
+						HPKT_LITERAL_HDR_VALUE_INCR &&
+				    lws_h2_hpack_no_store(wsi) &&
+				    lws_hpack_sink_name_start(h2n,
+						lws_hpack_dyn_str_max(h2n)))
+					return lws_h2_goaway(nwsi,
+							H2_ERR_INTERNAL_ERROR,
+							"OOM");
+			}
 			break;
 		}
 
@@ -2170,17 +2222,7 @@ int lws_hpack_interpret(struct lws *wsi, unsigned char c)
 			 	 * will be set.
 			 	 */
 				h2n->hpack_hdr_len++;
-				if (h2n->is_first_header_char) {
-					/*
-					 * Only a name we have from its start
-					 * is any use, not the rest of one the
-					 * block stopped storing partway through
-					 */
-					h2n->sink_name_len = 0;
-					h2n->sink_name_lost =
-						!lws_h2_hpack_no_store(wsi);
-				}
-				if (lws_h2_hpack_no_store(wsi))
+				if (h2n->sink_name)
 					lws_hpack_sink_name_char(h2n, c1);
 				if (h2n->is_first_header_char) {
 					h2n->is_first_header_char = 0;
@@ -2534,6 +2576,7 @@ add_it:
 
 		/* inserted, or not wanted after all */
 		lws_hpack_dyn_val_release(h2n);
+		lws_hpack_sink_name_release(h2n);
 
 		if (h2n->hpack_type != HPKT_INDEXED_HDR_6_VALUE_INCR) {
 

@@ -298,14 +298,13 @@ struct lws_h2_netconn {
 	uint16_t dyn_val_max;
 
 	/*
-	 * The literal name of a field in a block decoded without storing,
-	 * kept to know its token for its dynamic table entry.  The longest
-	 * name lws has a token for is far shorter: a longer one is no header
-	 * lws knows.
+	 * The name of a field that is being added to the dynamic table from a
+	 * block decoded without storing, for the token of its entry, or if lws
+	 * has none, for the entry to keep (see lws_hpack_sink_name_start())
 	 */
-#define LWS_H2_SINK_NAME_MAX 48
-	char sink_name[LWS_H2_SINK_NAME_MAX];
-	uint8_t sink_name_len;
+	char *sink_name;
+	uint16_t sink_name_len;
+	uint16_t sink_name_max;
 
 	unsigned int dyn_val_on:1;
 	unsigned int dyn_val_lost:1;

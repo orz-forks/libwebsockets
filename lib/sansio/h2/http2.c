@@ -293,7 +293,17 @@ lws_h2_pps_window_update(struct lws *wsi, unsigned int sid, unsigned int credit)
 static int
 lws_h2_update_conn_txcredit(struct lws *nwsi, int bump)
 {
-	if (!bump)
+	/*
+	 * Each stream's credit is given to the connection as well, and what it
+	 * did not use of that stays when it closes.  A window over 2^31 - 1,
+	 * which 8190 small requests would make of it, ends the connection
+	 * (RFC 9113 6.9.1).  So once there's plenty, it gets no more until some
+	 * of it is used.
+	 */
+	if (bump > LWS_H2_CONN_RX_CREDIT_MAX - nwsi->txc.peer_tx_cr_est)
+		bump = LWS_H2_CONN_RX_CREDIT_MAX - nwsi->txc.peer_tx_cr_est;
+
+	if (bump <= 0)
 		return 0;
 
 	nwsi->txc.peer_tx_cr_est += bump;
@@ -4178,6 +4188,13 @@ do_windows:
 
 					lws_h2_update_peer_txcredit_thresh(h2n->swsi,
 								    h2n->sid, m, m);
+
+					/*
+					 * With thousands of them, the nwsi may
+					 * have less than they have together
+					 */
+					if (wsi->txc.peer_tx_cr_est <= m)
+						lws_h2_update_conn_txcredit(wsi, m);
 				}
 #if defined(LWS_WITH_CLIENT)
 				else {

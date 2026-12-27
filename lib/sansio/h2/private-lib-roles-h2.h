@@ -131,6 +131,9 @@ lws_h2_state(struct lws *wsi, enum lws_h2_states s);
  * it opens, and it is topped back up as body is taken
  */
 #define LWS_H2_STREAM_RX_CREDIT (4 * 65536)
+
+/* the most a connection has at any time, for all of its streams */
+#define LWS_H2_CONN_RX_CREDIT_MAX (1 << 30)
 #define LWS_H2_FLAG_SETTINGS_ACK 1
 
 enum http2_hpack_state {

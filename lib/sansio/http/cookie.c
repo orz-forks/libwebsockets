@@ -411,6 +411,7 @@ static int
 lws_cookie_parse_date(const char *d, size_t len, time_t *t)
 {
 	struct tm date;
+	time_t date_t;
 	int offset = 0, i;
 
 	memset(&date, 0, sizeof(date));
@@ -487,10 +488,11 @@ next:
 		len--;
 	}
 
-	*t = mktime(&date);
-
-	if (*t < 0)
+	date_t = mktime(&date);
+	if (date_t < 0)
 		return -1;
+
+	*t = date_t;
 
 	return 0;
 }

@@ -25,6 +25,7 @@ The cookie cache is managed through context creation info struct members.
 |`.http_nsc_heap_max_footprint`|0, or Max size in bytes for the L1 heap cache|
 |`.http_nsc_heap_max_items`|0, or Max number of cookies allowed in L1 heap cache|
 |`.http_nsc_heap_max_payload`|0, or Largest cookie we are willing to handle|
+|`.http_nsc_in_memory`|1 to keep the cookies in the L1 heap cache only, with `.http_nsc_filepath` NULL|
 
 ## Enabling per-connection in lws
 

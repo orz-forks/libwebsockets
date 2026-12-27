@@ -118,6 +118,17 @@ enum {
  */
 #define NSC_PATH_MAX			256
 
+/*
+ * Without a file, this level holds nothing.  It is still there to give L1 the
+ * jar's rules: which lines are safe to store, and which request a cookie is for.
+ */
+
+static int
+nsc_in_memory(lws_cache_nscookiejar_t *cache)
+{
+	return !cache->cache.info.u.nscookiejar.filepath;
+}
+
 static int
 nsc_sibling_path(lws_cache_nscookiejar_t *cache, char *buf, size_t len,
 		 const char *suffix)
@@ -613,6 +624,9 @@ lws_cache_nscookiejar_lookup(struct lws_cache_ttl_lru *_c,
 	struct nsc_lookup_ctx ctx;
 	int ret, fd;
 
+	if (nsc_in_memory(cache))
+		return 0; /* the caller adds what L1 has */
+
 	fd = nsc_backing_open_lock(cache, LWS_O_RDONLY, __func__);
 	if (fd < 0)
 		return 1;
@@ -758,6 +772,9 @@ nsc_regen(lws_cache_nscookiejar_t *cache, const char *specific_key_delete,
 	struct nsc_regen_ctx ctx;
 	char filepath[NSC_PATH_MAX];
 	int fd, ret = 1;
+
+	if (nsc_in_memory(cache))
+		return 0;
 
 	memset(&ctx, 0, sizeof(ctx));
 	ctx.fdt = -1;
@@ -1086,6 +1103,9 @@ lws_cache_nscookiejar_get(struct lws_cache_ttl_lru *_c,
 	struct nsc_get_ctx ctx;
 	int ret, fd;
 
+	if (nsc_in_memory(cache))
+		return 1;
+
 	fd = nsc_backing_open_lock(cache, LWS_O_RDONLY, __func__);
 	if (fd < 0)
 		return 1;
@@ -1122,7 +1142,7 @@ lws_cache_nscookiejar_create(const struct lws_cache_creation_info *info)
 {
 	lws_cache_nscookiejar_t *cache;
 
-	if (!info->u.nscookiejar.filepath ||
+	if (info->u.nscookiejar.filepath &&
 	    strlen(info->u.nscookiejar.filepath) + 4 /* ".LCK" */ >=
 							NSC_PATH_MAX) {
 		lwsl_err("%s: jar path too long\n", __func__);
@@ -1153,7 +1173,7 @@ lws_cache_nscookiejar_expunge(struct lws_cache_ttl_lru *_c)
 	lws_cache_nscookiejar_t *cache = (lws_cache_nscookiejar_t *)_c;
 	int r;
 
-	if (!cache)
+	if (!cache || nsc_in_memory(cache))
 		return 0;
 
 	r = unlink(cache->cache.info.u.nscookiejar.filepath);
@@ -1192,8 +1212,12 @@ static void
 lws_cache_nscookiejar_debug_dump(struct lws_cache_ttl_lru *_c)
 {
 	lws_cache_nscookiejar_t *cache = (lws_cache_nscookiejar_t *)_c;
-	int fd = nsc_backing_open_lock(cache, LWS_O_RDONLY, __func__);
+	int fd;
 
+	if (nsc_in_memory(cache))
+		return;
+
+	fd = nsc_backing_open_lock(cache, LWS_O_RDONLY, __func__);
 	if (fd < 0)
 		return;
 

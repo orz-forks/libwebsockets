@@ -274,7 +274,10 @@ struct lws_cache_creation_info {
 	union {
 		struct {
 			const char 	*filepath;
-			/**< the filepath to store items in */
+			/**< the filepath to store items in, or NULL to store
+			 * nothing: then the items are only in the L1 cache, by
+			 * the rules of the jar for what a cookie is and which
+			 * request it is for */
 		} nscookiejar;
 		struct {
 			const char 	*dir;

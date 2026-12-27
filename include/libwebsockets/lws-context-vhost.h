@@ -1234,6 +1234,9 @@ struct lws_context_creation_info {
 	size_t					http_nsc_heap_max_payload;
 	/**< CONTEXT: 0, or the maximum size of a single cookie we are able to
 	 * handle */
+	uint8_t					http_nsc_in_memory;
+	/**< CONTEXT: 1 to have a cookiejar without a file, for as long as the
+	 * context exists.  .http_nsc_filepath must be NULL then. */
 #endif
 
 #if defined(LWS_WITH_CACHE_BLOB)

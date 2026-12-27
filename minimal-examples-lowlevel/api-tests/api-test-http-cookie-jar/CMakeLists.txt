@@ -40,6 +40,16 @@ if (requirements)
 			     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
 			     TIMEOUT 60)
 
+	# the same without a file
+	lws_get_free_port(PORT_HTTP_COOKIE_JAR_IN_MEMORY)
+
+	add_test(NAME api-test-http-cookie-jar-in-memory
+		 COMMAND lws-api-test-http-cookie-jar
+			 -p ${PORT_HTTP_COOKIE_JAR_IN_MEMORY} --in-memory)
+	set_tests_properties(api-test-http-cookie-jar-in-memory PROPERTIES
+			     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+			     TIMEOUT 60)
+
 	if (websockets_shared)
 		target_link_libraries(${SAMP} websockets_shared ${LIBWEBSOCKETS_DEP_LIBS})
 		add_dependencies(${SAMP} websockets_shared)

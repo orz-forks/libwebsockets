@@ -2071,7 +2071,12 @@ lws_create_context(const struct lws_context_creation_info *info)
 	}
 
 #if defined(LWS_WITH_CACHE_NSCOOKIEJAR) && defined(LWS_WITH_CLIENT)
-	if (info->http_nsc_filepath) {
+	if (info->http_nsc_filepath && info->http_nsc_in_memory) {
+		lwsl_cx_err(context, "http_nsc_in_memory has no filepath");
+		goto bail;
+	}
+
+	if (info->http_nsc_filepath || info->http_nsc_in_memory) {
 		memset(&ci, 0, sizeof(ci));
 
 		ci.cx			   = context;

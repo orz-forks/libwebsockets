@@ -37,6 +37,8 @@
  * sending the cookies for a request keeps filling L1 from the jar file and
  * evicting, while the result set of the lookup is being walked.
  *
+ * With --in-memory, the jar has no file (info->http_nsc_in_memory).
+ *
  * This file is made available under the Creative Commons CC0 1.0 Universal
  * Public Domain Dedication.
  */
@@ -511,7 +513,10 @@ main(int argc, const char **argv)
 	info.options = LWS_SERVER_OPTION_EXPLICIT_VHOSTS;
 	/* the server and client wsi, plus lws' own */
 	info.fd_limit_per_thread = 0;
-	info.http_nsc_filepath = jar;
+	if (lws_cmdline_option(argc, argv, "--in-memory"))
+		info.http_nsc_in_memory = 1;
+	else
+		info.http_nsc_filepath = jar;
 
 	context = lws_create_context(&info);
 	if (!context) {

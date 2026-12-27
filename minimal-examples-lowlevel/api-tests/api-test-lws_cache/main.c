@@ -963,6 +963,78 @@ test_nsc_path_too_long(void)
 }
 
 /*
+ * A jar without a file: L1 has all the cookies there are, and nothing is
+ * written anywhere.  What may be stored, and which request a cookie is for, is
+ * decided like for a jar with one.
+ */
+
+static int
+test_nsc_in_memory(void)
+{
+	static const char *star_line =
+		"host.com\tFALSE\t/\tTRUE\t4000000000\t*\tstarvalue";
+	struct lws_cache_ttl_lru *l1 = NULL, *nsc = NULL;
+	lws_usec_t later = lws_now_usecs() + LWS_US_PER_SEC * 10;
+	lws_cache_results_t cr;
+	int ret = 1;
+	size_t size;
+	char *po;
+
+	lwsl_user("%s\n", __func__);
+	tests++;
+
+	if (nsc_pair_create(NULL, 0, 0, &nsc, &l1))
+		goto cdone;
+
+	if (lws_cache_write_through(l1, tag_cookie1, (const uint8_t *)cookie1,
+				    strlen(cookie1), later, NULL) ||
+	    lws_cache_write_through(l1, tag_cookie2, (const uint8_t *)cookie2,
+				    strlen(cookie2), later, NULL) ||
+	    lws_cache_write_through(l1, tag_cookie4, (const uint8_t *)cookie4,
+				    strlen(cookie4), later, NULL)) {
+		lwsl_err("%s: write failed\n", __func__);
+		goto cdone;
+	}
+
+	if (!lws_cache_write_through(l1, "host.com|/|*",
+				     (const uint8_t *)star_line,
+				     strlen(star_line), later, NULL)) {
+		lwsl_err("%s: accepted a wildcard name\n", __func__);
+		goto cdone;
+	}
+	lws_cache_item_remove(l1, "host.com|/|*");
+
+	/* the cookies for / and /xxx, but not the one for /yyy */
+
+	if (lws_cache_lookup(l1, "host.com|/xxx|*", (const void **)&cr.ptr,
+			     &cr.size) || cr.size != 59) {
+		lwsl_err("%s: wrong lookup result\n", __func__);
+		goto cdone;
+	}
+
+	if (lws_cache_item_get(l1, tag_cookie1, (const void **)&po, &size) ||
+	    size != strlen(cookie1) || memcmp(po, cookie1, size) ||
+	    !lws_cache_item_get(nsc, tag_cookie1, (const void **)&po, &size))
+		goto cdone;
+
+	if (lws_cache_item_remove(l1, tag_cookie1) ||
+	    !lws_cache_item_get(l1, tag_cookie1, (const void **)&po, &size)) {
+		lwsl_err("%s: remove failed\n", __func__);
+		goto cdone;
+	}
+
+	ret = 0;
+
+cdone:
+	nsc_pair_destroy(&nsc, &l1);
+
+	if (ret)
+		lwsl_warn("%s: fail\n", __func__);
+
+	return ret;
+}
+
+/*
  * Lookup result sets are cached in L1 by their wildcard key.  Two lookups
  * whose keys only differ after the first 125 chars are different lookups,
  * and must not be answered with the same result set.
@@ -1185,6 +1257,8 @@ int main(int argc, const char **argv)
 	if (test_nsc_long_lookup_keys())
 		fail++;
 	if (test_nsc_path_too_long())
+		fail++;
+	if (test_nsc_in_memory())
 		fail++;
 #endif
 

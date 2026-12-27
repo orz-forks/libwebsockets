@@ -7092,6 +7092,13 @@ lws_quic_stream_cleanup(struct lws *wsi)
 			stop_peer = !wsi->quic.qs->fin_received;
 		}
 
+#if defined(LWS_ROLE_H3)
+		/* as h2 says it of an answer that is going away unfinished */
+		if (tx_reset && lwsi_role_h3(wsi) && lwsi_role_server(wsi) &&
+		    !wsi->quic.qs->close_app_err)
+			wsi->quic.qs->close_app_err = LWS_H3_INTERNAL_ERROR;
+#endif
+
 		/* If we're abandoning our own sending side, notify the peer */
 		if (tx_reset) {
 			/*
@@ -7105,6 +7112,7 @@ lws_quic_stream_cleanup(struct lws *wsi)
 			 * watchdog to closing the stream.
 			 */
 			if (wsi->http.sent_response_headers &&
+			    !wsi->http.answer_failed &&
 			    !wsi->quic.qs->sent_fin && !wsi->mux_stream_immortal &&
 			    /*
 			     * Only the server response side can be "user code
@@ -7174,11 +7182,12 @@ lws_quic_stream_cleanup(struct lws *wsi)
 #if defined(LWS_ROLE_H3)
 		/*
 		 * We are abandoning a request stream before we answered it, for
-		 * any reason but refusing it for want of an ah (G-028): it
-		 * counts against the connection, as one the peer reset does.
-		 * One the peer reset was counted already, when it did.
+		 * any reason but refusing it for want of an ah (G-028) or our
+		 * app having failed: it counts against the connection, as one
+		 * the peer reset does.  One the peer reset was counted already,
+		 * when it did.
 		 */
-		if (tx_reset && nwsi &&
+		if (tx_reset && nwsi && !wsi->http.answer_failed &&
 		    wsi->quic.qs->close_app_err != LWS_H3_REQUEST_REJECTED)
 			lws_quic_reset_budget_spend(nwsi, wsi);
 #endif

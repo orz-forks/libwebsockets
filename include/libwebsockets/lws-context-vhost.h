@@ -1527,7 +1527,8 @@ struct lws_context_creation_info {
 	 * on a request stream), and us resetting one for any reason but
 	 * having answered it (eg, a protocol error on it, its body coming
 	 * too slowly, the app abandoning it), other than refusing it for
-	 * want of a header table (see .max_http_header_pool_per_mux).  A
+	 * want of a header table (see .max_http_header_pool_per_mux) or
+	 * because of lws_http_answer_failed().  A
 	 * burst of up to the limit is allowed, and room for more comes back
 	 * at the limit per window.  Going over it ends the connection, with
 	 * GOAWAY ENHANCE_YOUR_CALM on h2 or H3_EXCESSIVE_LOAD on h3.

@@ -932,8 +932,12 @@ rops_close_kill_connection_h2(struct lws *wsi, enum lws_close_status reason)
 		 * tell the peer the rest is not coming, it would wait on the
 		 * stream for ever.  Not when the connection itself is closing,
 		 * which says it for every stream.
+		 *
+		 * Not CANCEL: clients that send it themselves for a request
+		 * they gave up, eg, node's http2, don't report it as an error,
+		 * and their user takes the part that came for all of it.
 		 */
-		if (lws_h2_rst_stream(wsi, H2_ERR_CANCEL,
+		if (lws_h2_rst_stream(wsi, H2_ERR_INTERNAL_ERROR,
 				      "answer abandoned"))
 			lwsl_wsi_info(wsi, "%s: couldn't queue RST_STREAM",
 				      __func__);

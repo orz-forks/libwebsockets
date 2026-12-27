@@ -1257,6 +1257,23 @@ LWS_VISIBLE LWS_EXTERN int LWS_WARN_UNUSED_RESULT
 lws_http_transaction_completed(struct lws *wsi);
 
 /**
+ * lws_http_answer_failed() - end an answer that can't be completed
+ * \param wsi:	server h1 connection, or h2 / h3 stream
+ *
+ * For when the app can't go on with an answer it started, eg, what it gets the
+ * body from failed.  The peer is told, instead of taking the part it has for
+ * the whole: an h1 connection closes without the end of the body, and an h2 or
+ * h3 stream is reset with INTERNAL_ERROR.  Anything of the answer lws still has
+ * to send is dropped.
+ *
+ * It closes from the event loop, with the usual callbacks, so this may be called
+ * at any time.  Unlike returning nonzero from a callback, it doesn't count
+ * against the vhost's .mux_reset_limit: the peer has no part in it.
+ */
+LWS_VISIBLE LWS_EXTERN void
+lws_http_answer_failed(struct lws *wsi);
+
+/**
  * lws_http_headers_detach() - drop the associated headers storage and allow
  *				it to be reused by another connection
  * \param wsi:	http connection

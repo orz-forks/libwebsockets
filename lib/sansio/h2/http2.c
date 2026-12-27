@@ -820,9 +820,10 @@ lws_h2_rst_stream(struct lws *wsi, uint32_t err, const char *reason)
 	/*
 	 * Only an answered stream is reset with NO_ERROR, eg, one the peer
 	 * had not finished sending on: anything else counts against the
-	 * connection
+	 * connection, unless it's our app that failed
 	 */
-	if (err != H2_ERR_NO_ERROR && lwsi_role_server(wsi))
+	if (err != H2_ERR_NO_ERROR && lwsi_role_server(wsi) &&
+	    !wsi->http.answer_failed)
 		return lws_h2_reset_budget_spend(nwsi);
 
 	return 0;

@@ -4908,6 +4908,13 @@ lws_h1_answer_short(struct lws *wsi)
 	return lws_http_status_has_body(code);
 }
 
+void
+lws_http_answer_failed(struct lws *wsi)
+{
+	wsi->http.answer_failed = 1;
+	lws_wsi_close(wsi, LWS_TO_KILL_ASYNC);
+}
+
 int LWS_WARN_UNUSED_RESULT
 lws_http_transaction_completed(struct lws *wsi)
 {

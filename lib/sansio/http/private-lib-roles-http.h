@@ -575,6 +575,9 @@ struct _lws_http_mode_related {
 	 * after we started responding but never sent END_STREAM" (the latter is
 	 * a user-code bug we want to warn about).  Cleared on transaction
 	 * rearm. */
+	unsigned int answer_failed:1;
+	/**< server: lws_http_answer_failed() was called, the wsi is about to
+	 * close for it */
 
 	char *digest_auth_hdr;
 	char *extra_onward_headers;

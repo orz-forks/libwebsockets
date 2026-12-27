@@ -40,6 +40,11 @@
  * end A's connection with GOAWAY ENHANCE_YOUR_CALM, having dispatched not
  * many more than RR_LIMIT requests.  Then connection B, which resets
  * nothing, has three times RR_LIMIT GETs answered on its connection.
+ *
+ * --case failed: the server starts three times RR_LIMIT answers on one
+ *   connection, and then says of each lws_http_answer_failed().  Each stream
+ *   must be reset with INTERNAL_ERROR, and none of them count towards
+ *   RR_LIMIT: another GET on the connection is answered.
  */
 
 #include <libwebsockets.h>
@@ -57,6 +62,7 @@
 #define RR_PING			6
 #define RR_GOAWAY		7
 #define RR_UNKNOWN_TYPE		0x77
+#define RR_ERR_INTERNAL_ERROR	2
 #define RR_ERR_CANCEL		8
 #define RR_ERR_ENHANCE_YOUR_CALM	0xb
 #define RR_FL_END_STREAM	0x01
@@ -84,6 +90,7 @@ enum rr_case {
 	RR_CASE_HPACK,
 	RR_CASE_IGNORED,
 	RR_CASE_RESET,
+	RR_CASE_FAILED,
 };
 
 struct pss_srv {
@@ -183,6 +190,10 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 		lws_callback_on_writable(wsi);
 		return 0;
 
+	case LWS_CALLBACK_HTTP_BODY_COMPLETION:
+		/* also comes without a body: the dummy would answer it */
+		return 0;
+
 	case LWS_CALLBACK_HTTP_WRITEABLE:
 		if (!pss->respond)
 			return 0;
@@ -190,6 +201,12 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 		if (!strcmp(pss->path, "/slow"))
 			/* the work goes on: its answer is started, not ended */
 			return srv_respond_start(wsi);
+		if (!strcmp(pss->path, "/fail")) {
+			if (srv_respond_start(wsi))
+				return 1;
+			lws_http_answer_failed(wsi);
+			return 0;
+		}
 		return srv_respond(wsi);
 
 	default:
@@ -318,19 +335,20 @@ static const uint8_t ua_incr[] = { 0x40 | 58, 5, 'r', 'r', '-', 'u', 'a' };
 
 static int rr_connect(struct rr_conn *c);
 
-/* --case reset: the next batch of GETs, from c->first_sid */
+/* --case reset, failed: the next batch of GETs, from c->first_sid */
 static void
 rr_batch(struct rr_conn *c)
 {
+	const char *path = rr_case == RR_CASE_FAILED ? "/fail" :
+			   c == &conns[0] ? "/slow" : "/ok";
 	uint32_t n;
 
 	for (n = 0; n < RR_BATCH; n++)
-		rr_get(c, c->first_sid + (2 * n), c == &conns[0] ? "/slow" :
-								    "/ok", 1);
+		rr_get(c, c->first_sid + (2 * n), path, 1);
 	c->batches++;
 }
 
-/* --case reset: has the whole batch had its answer started / ended? */
+/* --case reset, failed: did the whole batch have its answer started / ended? */
 static int
 rr_batch_done(struct rr_conn *c, const char *what)
 {
@@ -415,6 +433,7 @@ rr_start(struct rr_conn *c)
 		break;
 
 	case RR_CASE_RESET:
+	case RR_CASE_FAILED:
 		c->first_sid = 1;
 		rr_batch(c);
 		break;
@@ -481,6 +500,24 @@ rr_progress(struct rr_conn *c, uint8_t type, uint32_t sid,
 
 	case RR_CASE_RESET:
 		rr_reset_progress(c);
+		break;
+
+	case RR_CASE_FAILED:
+		if (c->step == 1) {
+			if (c->ended[c->first_sid])
+				rr_finish("failed answers reset, and the "
+					  "connection goes on", 0);
+			break;
+		}
+		if (!rr_batch_done(c, c->rst))
+			break;
+		c->first_sid += 2 * RR_BATCH;
+		if (c->batches * RR_BATCH < RR_GOOD)
+			rr_batch(c);
+		else {
+			c->step = 1;
+			rr_get(c, c->first_sid, "/ok", 1);
+		}
 		break;
 
 	case RR_CASE_IGNORED:
@@ -589,9 +626,15 @@ rr_rx_frame(struct rr_conn *c, const uint8_t *f, size_t len)
 		      ((uint32_t)pl[2] << 8) | pl[3];
 		lwsl_user("%s: RST_STREAM sid %u err %u\n", __func__,
 			  (unsigned int)sid, (unsigned int)err);
-		/* the server finished with a stream it answered */
-		if (err || !c->ended[sid])
-			return 1;
+		if (rr_case == RR_CASE_FAILED) {
+			/* the server failed one it had only started to answer */
+			if (err != RR_ERR_INTERNAL_ERROR || !c->answered[sid] ||
+			    c->ended[sid])
+				return 1;
+		} else
+			/* the server finished with a stream it answered */
+			if (err || !c->ended[sid])
+				return 1;
 		c->rst[sid] = 1;
 		break;
 
@@ -751,7 +794,7 @@ int
 main(int argc, const char **argv)
 {
 	static const char * const case_names[] = {
-		"ping", "hpack", "ignored", "reset"
+		"ping", "hpack", "ignored", "reset", "failed"
 	};
 	struct lws_context_creation_info info;
 	const char *p;
@@ -772,7 +815,7 @@ main(int argc, const char **argv)
 				break;
 		if (n == (int)LWS_ARRAY_SIZE(case_names)) {
 			lwsl_err("--case ping (default) | hpack | ignored | "
-				 "reset\n");
+				 "reset | failed\n");
 			return 1;
 		}
 		rr_case = (enum rr_case)n;

@@ -5265,7 +5265,8 @@ lws_http_transaction_completed(struct lws *wsi)
 			}
 #endif
 		} else {
-			if (++wsi->http.pipeline_count > 64) {
+			if (!wsi->a.vhost->server_no_pipeline_limit &&
+			    ++wsi->http.pipeline_count > 64) {
 				lwsl_warn("%s: %s: too many pipelined requests\n",
 					  __func__, lws_wsi_tag(wsi));
 				return 1;

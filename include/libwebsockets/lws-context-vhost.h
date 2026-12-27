@@ -1640,6 +1640,16 @@ struct lws_context_creation_info {
 	 * With a proxy it starts again for the handshake, once the proxy has
 	 * connected us. */
 
+	uint8_t				server_no_pipeline_limit;
+	/**< VHOST: how many requests a client may send on an h1 connection
+	 * without waiting for the answers.
+	 *
+	 * 0, the default: 64.  After as many in a row that were there already when
+	 * the last one was completed, the connection is closed, and those behind
+	 * them get no answer.
+	 *
+	 * 1: any number.  They are answered one after another, as always. */
+
 	uint8_t				no_extended_connect;
 	/**< VHOST: if a server's h2 and h3 connections can carry ws, and h3 also
 	 * WebTransport.  A client asks for either with an extended CONNECT

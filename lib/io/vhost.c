@@ -280,6 +280,7 @@ lws_create_vhost(struct lws_context *context,
 	vh->server_any_http_method	= info->server_any_http_method;
 	vh->server_raw_uri		= info->server_raw_uri;
 	vh->server_upgrade_optional	= info->server_upgrade_optional;
+	vh->server_no_pipeline_limit	= info->server_no_pipeline_limit;
 	vh->http_body_piece_secs	= info->http_body_piece_secs;
 	vh->http_body_grace_secs	= info->http_body_grace_secs ?
 					  info->http_body_grace_secs : 20;

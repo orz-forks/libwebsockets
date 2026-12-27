@@ -978,6 +978,7 @@ struct lws_vhost {
 	uint8_t server_any_http_method; /* 1 = the app gets any token */
 	uint8_t server_raw_uri; /* 1 = the app gets it undecoded */
 	uint8_t server_upgrade_optional; /* 1 = serve it as http if not done */
+	uint8_t server_no_pipeline_limit; /* 0 = close after 64 in a row */
 };
 
 #if defined(LWS_WITH_DHT)

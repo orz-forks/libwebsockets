@@ -1089,6 +1089,12 @@ enum lws_callback_reasons {
 	 * independent of connection state, it must not be confused with
 	 * LWS_CALLBACK_CLOSED. */
 
+	LWS_CALLBACK_WS_PEER_CLOSE_ACK					= 222,
+	/**< The peer answered the Close WS packet we sent.  in and len are
+	 * what its answer carries, as for LWS_CALLBACK_WS_PEER_INITIATED_CLOSE.
+	 * The connection closes now, whatever you return.  One that closes
+	 * with neither of the two callbacks had no closing handshake. */
+
 	/****** add new things just above ---^ ******/
 
 	LWS_CALLBACK_USER = 1000,

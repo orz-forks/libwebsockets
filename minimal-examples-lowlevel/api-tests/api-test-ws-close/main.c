@@ -9,8 +9,8 @@
  * Exercises the clean ws close handshake in both directions, over h1, over
  * ws-over-h2 (RFC 8441) and, with h3 built, over ws-over-h3 (RFC 9220), with
  * a ws server vhost and a ws client in one process, and checks that the
- * close status code and reason reach the peer intact and that both sides
- * see their close callbacks.
+ * close status code and reason reach the peer intact, that its answer comes
+ * back with the same ones, and that both sides see their close callbacks.
  *
  * With --proxy host:port, --socks host:port and --socks-auth host:port it
  * additionally runs h1 legs through an http CONNECT proxy, a SOCKS5 proxy
@@ -276,8 +276,8 @@ static lws_usec_t spin_us, leg_spin_us;
 static lws_usec_t leg_start, stall_started, last_fill, stall_cpu;
 
 /* per-leg state */
-static int cli_closed, srv_closed, peer_close_seen, peer_close_ok, sent_close,
-	   sent_msg, cli_sent, stall_stage, srv_close_flushes;
+static int cli_closed, srv_closed, peer_close_seen, peer_close_ok, ack_seen,
+	   ack_ok, sent_close, sent_msg, cli_sent, stall_stage, srv_close_flushes;
 static size_t cli_rx, srv_filled;
 
 static void
@@ -344,7 +344,7 @@ leg_done_check(void)
 	 * flush, without a Close frame, as does dropping it
 	 */
 	if (srv_close_flushes || legs[cur].drop) {
-		if (peer_close_seen) {
+		if (peer_close_seen || ack_seen) {
 			fail_leg("close frame after a flush");
 			return;
 		}
@@ -355,6 +355,14 @@ leg_done_check(void)
 		}
 		if (!peer_close_ok) {
 			fail_leg("close code / reason did not survive");
+			return;
+		}
+		if (!ack_seen) {
+			fail_leg("the peer's answer was not reported");
+			return;
+		}
+		if (!ack_ok) {
+			fail_leg("the peer's answer is not what we sent");
 			return;
 		}
 	}
@@ -397,30 +405,19 @@ check_encap(struct lws *wsi)
 	return 0;
 }
 
-static void
-check_peer_close(void *in, size_t len, int code, const char *reason)
+/* is it the close that was started, with this code and reason? */
+static int
+close_matches(void *in, size_t len, int code, const char *reason)
 {
 	const uint8_t *p = (const uint8_t *)in;
-	size_t rl = strlen(reason);
 
-	peer_close_seen = 1;
-
-	if (len != 2 + rl) {
-		lwsl_err("close payload len %d, expected %d\n", (int)len,
-			 (int)(2 + rl));
-		return;
-	}
-	if (((p[0] << 8) | p[1]) != code) {
-		lwsl_err("close code %d, expected %d\n", (p[0] << 8) | p[1],
-			 code);
-		return;
-	}
-	if (memcmp(p + 2, reason, rl)) {
-		lwsl_err("close reason mismatch\n");
-		return;
+	if (legs[cur].default_reason) {
+		code = LWS_CLOSE_STATUS_NORMAL;
+		reason = "";
 	}
 
-	peer_close_ok = 1;
+	return len == 2 + strlen(reason) && ((p[0] << 8) | p[1]) == code &&
+	       !memcmp(p + 2, reason, len - 2);
 }
 
 /* compresses, but not to nothing */
@@ -786,10 +783,15 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 			fail_leg("server saw a peer close it initiated");
 			return -1;
 		}
-		if (legs[cur].default_reason)
-			check_peer_close(in, len, LWS_CLOSE_STATUS_NORMAL, "");
-		else
-			check_peer_close(in, len, CLI_CODE, CLI_REASON);
+		peer_close_seen = 1;
+		peer_close_ok = close_matches(in, len, CLI_CODE, CLI_REASON);
+		break;
+
+	case LWS_CALLBACK_WS_PEER_CLOSE_ACK:
+		lwsl_user("%s: server: client answered our close, %d bytes\n",
+			  __func__, (int)len);
+		ack_seen = 1;
+		ack_ok = close_matches(in, len, SRV_CODE, SRV_REASON);
 		break;
 
 	case LWS_CALLBACK_CLOSED:
@@ -892,10 +894,15 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 			fail_leg("client saw a peer close it initiated");
 			return -1;
 		}
-		if (legs[cur].default_reason)
-			check_peer_close(in, len, LWS_CLOSE_STATUS_NORMAL, "");
-		else
-			check_peer_close(in, len, SRV_CODE, SRV_REASON);
+		peer_close_seen = 1;
+		peer_close_ok = close_matches(in, len, SRV_CODE, SRV_REASON);
+		break;
+
+	case LWS_CALLBACK_WS_PEER_CLOSE_ACK:
+		lwsl_user("%s: client: server answered our close, %d bytes\n",
+			  __func__, (int)len);
+		ack_seen = 1;
+		ack_ok = close_matches(in, len, CLI_CODE, CLI_REASON);
 		break;
 
 	case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
@@ -997,7 +1004,7 @@ start_leg(lws_sorted_usec_list_t *sul)
 	lwsl_user("--- leg %d (%s): starting ---\n", cur, legs[cur].name);
 
 	cli_closed = srv_closed = peer_close_seen = peer_close_ok =
-			sent_close = sent_msg = cli_sent = stall_stage =
+			ack_seen = ack_ok = sent_close = sent_msg = cli_sent = stall_stage =
 			srv_close_flushes = 0;
 	cli_rx = srv_filled = 0;
 	srv_wsi = cli_wsi = NULL;

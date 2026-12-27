@@ -706,6 +706,10 @@ spill:
 				 * finish our close
 				 */
 				lwsl_wsi_parser(wsi, "seen server's close ack");
+				wsi->a.protocol->callback(wsi,
+					LWS_CALLBACK_WS_PEER_CLOSE_ACK,
+					wsi->user_space, pp,
+					wsi->ws->rx_ubuf_head);
 				return LWS_HPI_RET_PLEASE_CLOSE_ME;
 			}
 

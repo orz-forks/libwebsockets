@@ -722,6 +722,10 @@ spill:
 				 * finish our close
 				 */
 				lwsl_parser("seen client close ack\n");
+				wsi->a.protocol->callback(wsi,
+					LWS_CALLBACK_WS_PEER_CLOSE_ACK,
+					wsi->user_space, pp,
+					wsi->ws->rx_ubuf_head);
 				goto ret_asking_close;
 			}
 

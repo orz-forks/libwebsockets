@@ -1040,6 +1040,12 @@ lws_hdr_simple_create(struct lws *wsi, enum lws_token_indexes h, const char *s)
 		return 0;
 	}
 
+	return lws_hdr_simple_add(wsi, h, s);
+}
+
+int LWS_WARN_UNUSED_RESULT
+lws_hdr_simple_add(struct lws *wsi, enum lws_token_indexes h, const char *s)
+{
 	/* check before moving nfrag on: never leave it naming no slot */
 	if (wsi->stream.ah->nfrag + 1 >= (int)LWS_ARRAY_SIZE(wsi->stream.ah->frags)) {
 		lwsl_warn("More hdr frags than we can deal with, dropping\n");

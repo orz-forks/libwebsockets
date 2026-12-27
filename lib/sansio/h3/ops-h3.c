@@ -1507,7 +1507,10 @@ lws_h3_qpack_header_cb(void *user, int name_idx, const char *name, size_t name_l
 			if (lws_h3_parse_path(wsi, value, value_len))
 				return -1;
 		} else {
-			if (lws_hdr_simple_create(wsi, (enum lws_token_indexes)tok, value))
+			/* an empty pseudo-header counts as a missing one */
+			if (is_pseudo ?
+			    lws_hdr_simple_create(wsi, (enum lws_token_indexes)tok, value) :
+			    lws_hdr_simple_add(wsi, (enum lws_token_indexes)tok, value))
 				return -1;
 		}
 	} else {

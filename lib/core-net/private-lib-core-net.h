@@ -2183,6 +2183,12 @@ lws_wsi_request_uri(struct lws *wsi);
 
 int LWS_WARN_UNUSED_RESULT
 lws_hdr_simple_create(struct lws *wsi, enum lws_token_indexes h, const char *s);
+/*
+ * The same for a header line from the peer: an empty one is kept like any other,
+ * instead of removing the lines before it
+ */
+int LWS_WARN_UNUSED_RESULT
+lws_hdr_simple_add(struct lws *wsi, enum lws_token_indexes h, const char *s);
 #if defined(LWS_WITH_CLIENT)
 int LWS_WARN_UNUSED_RESULT
 lws_client_stash_to_headers(struct lws *wsi);

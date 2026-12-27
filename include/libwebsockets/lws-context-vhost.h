@@ -436,6 +436,8 @@ typedef uint64_t (*lws_quic_tx_credit_cb_t)(struct lws *wsi, uint64_t current_wi
 
 #define LWS_FD_LIMIT_PER_THREAD_MIN (LWS_FD_LIMIT_INTERNAL + 8 /* overhead */)
 
+/* for .http_body_piece_secs: no limit */
+#define LWS_HTTP_BODY_PIECE_SECS_NONE	0xffffu
 /* for .http_body_min_rate: a request body may arrive as slowly as it likes */
 #define LWS_HTTP_BODY_MIN_RATE_NONE	0xffffffffu
 /* for .mux_reset_limit: a connection's streams may be reset without limit */
@@ -1499,12 +1501,12 @@ struct lws_context_creation_info {
 	uint32_t			http_body_min_rate;
 	/**< VHOST: 0 for default (500), the slowest a request body may arrive
 	 * on average, in bytes per second, or LWS_HTTP_BODY_MIN_RATE_NONE for
-	 * no limit beyond .timeout_secs between its pieces.  The body has
+	 * no limit beyond .http_body_piece_secs between its pieces.  The body has
 	 * .http_body_grace_secs from its request's headers, plus a second for
 	 * each .http_body_min_rate bytes of it taken so far: one falling
 	 * behind that is given up on as for a timeout, which resets an h2 or
 	 * h3 stream, giving back what it holds, or closes an h1 connection.
-	 * Each piece still has to come within .timeout_secs of the last.
+	 * Each piece still has to come within .http_body_piece_secs of the last.
 	 *
 	 * Without it, a peer trickling a byte of body every few seconds holds
 	 * its request, and its header table, for as long as it likes.  The
@@ -1513,6 +1515,15 @@ struct lws_context_creation_info {
 	 * not taking the body counts too, eg, while rx flow control is off, or
 	 * a cgi or the onward connection of a proxy mount is slow to take it.
 	 * Immortal streams (eg, long polls) are not limited. */
+
+	uint16_t			http_body_piece_secs;
+	/**< VHOST: 0 for default (.timeout_secs), or the seconds a server waits
+	 * for each piece of a request body after the last one.  Or
+	 * LWS_HTTP_BODY_PIECE_SECS_NONE, if a client may take as long as it likes,
+	 * whatever .http_body_min_rate says: the app has to see to it then that
+	 * nobody holds a connection for ever, eg, with lws_set_timer_usecs().  On
+	 * h1 that goes for the rest of a body as well that is discarded after an
+	 * early answer. */
 
 	uint16_t			http_body_grace_secs;
 	/**< VHOST: 0 for default (20), or the seconds a request body has

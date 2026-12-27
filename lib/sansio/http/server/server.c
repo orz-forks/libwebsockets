@@ -2717,9 +2717,29 @@ lws_h1_request_framing(struct lws *wsi)
 	wsi->http.conn_type = conn_type;
 }
 
+/* Wait for the next piece of a request body */
+static void
+lws_http_body_piece_timeout(struct lws *wsi)
+{
+	unsigned int secs = wsi->a.vhost->http_body_piece_secs;
+
+	if (secs != LWS_HTTP_BODY_PIECE_SECS_NONE) {
+		lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT,
+				secs ? (int)secs :
+				       (int)wsi->a.context->timeout_secs);
+		return;
+	}
+
+	/*
+	 * A stream without a timeout does not count as busy, and its connection
+	 * would be closed as an idle one
+	 */
+	lws_mux_mark_immortal(wsi);
+}
+
 /*
  * A request body's timeout.  Each piece renews the wait for the next, up to
- * timeout_secs, but the body as a whole must also keep up with the vhost's
+ * http_body_piece_secs, but the body as a whole must also keep up with the vhost's
  * minimum rate (G-028): it may take the grace time from its request's
  * headers, plus a second for each http_body_min_rate bytes of it taken so
  * far.  Whichever comes sooner is armed.  A body already behind is given up
@@ -2730,17 +2750,18 @@ void
 lws_http_body_timeout_arm(struct lws *wsi)
 {
 	const struct lws_vhost *vh = wsi->a.vhost;
-	lws_usec_t to = (lws_usec_t)wsi->a.context->timeout_secs *
-							LWS_US_PER_SEC,
-		   now, spent, allowed;
+	lws_usec_t to, now, spent, allowed;
 	uint64_t secs;
 
 	if (vh->http_body_min_rate == LWS_HTTP_BODY_MIN_RATE_NONE ||
+	    vh->http_body_piece_secs == LWS_HTTP_BODY_PIECE_SECS_NONE ||
 	    wsi->mux_stream_immortal) {
-		lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT,
-				(int)wsi->a.context->timeout_secs);
+		lws_http_body_piece_timeout(wsi);
 		return;
 	}
+
+	to = (lws_usec_t)(vh->http_body_piece_secs ? vh->http_body_piece_secs :
+				wsi->a.context->timeout_secs) * LWS_US_PER_SEC;
 
 	now = lws_wsi_now(wsi);
 	if (!wsi->http.rx_body_start)
@@ -3548,9 +3569,13 @@ lws_http_action_gates(struct lws *wsi, struct lws_http_gate *g)
 	 * if there is content supposed to be coming,
 	 * put a timeout on it having arrived
 	 */
-	if (!wsi->mux_stream_immortal)
-		lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT,
-				(int)wsi->a.context->timeout_secs);
+	if (!wsi->mux_stream_immortal) {
+		if (lws_http_request_has_body(wsi))
+			lws_http_body_piece_timeout(wsi);
+		else
+			lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT,
+					(int)wsi->a.context->timeout_secs);
+	}
 
 #ifdef LWS_WITH_ACCESS_LOG
 	lws_prepare_access_log_info(wsi, g->uri_ptr, g->uri_len, g->meth);
@@ -4064,8 +4089,7 @@ deal_body:
 			/* an interim response is not the head of the answer */
 			wsi->http.tx_head_ended = 0;
 			wsi->http.tx_head_crlf = 0;
-			lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT,
-					(int)wsi->a.context->timeout_secs);
+			lws_http_body_piece_timeout(wsi);
 		}
 	}
 	wsi->http.rx_content_remain = wsi->http.rx_content_length;

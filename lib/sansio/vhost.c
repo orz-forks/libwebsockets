@@ -707,9 +707,73 @@ lws_get_vhost_by_name(struct lws_context *context, const char *name)
 				  LCCSCF_ALLOW_INSECURE)
 #endif
 
+#if defined(LWS_ROLE_H1)
+/*
+ * The connection shows that its server speaks h1: its request went out as h1,
+ * so tls did not choose h2, or there is no tls to ask...
+ */
+static int
+lws_client_h1_conn_known(struct lws *w)
+{
+	if (!lwsi_role_h1(w))
+		return 0;
+
+	if (lwsi_carrier(w) > LCR_H1C_ISSUE_HANDSHAKE)
+		return 1;
+
+#if defined(LWS_WITH_TLS)
+	if (w->use_ssl & LCCSCF_USE_SSL)
+		return 0;
+#endif
+
+	return !(w->flags & LCCSCF_H2_PRIOR_KNOWLEDGE);
+}
+
+/* ... as any of the connections to wsi's endpoint, listed under name, may do */
+static int
+lws_client_h1_endpoint_known(struct lws *wsi, const char *name)
+{
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			lws_dll2_get_head(&wsi->a.vhost->dll_cli_active_conns_owner)) {
+		struct lws *w = lws_container_of(d, struct lws,
+						 dll_cli_active_conns);
+
+		if (w->tsi == wsi->tsi && w->c_port == wsi->c_port &&
+#if defined(LWS_WITH_TLS)
+		    (w->use_ssl & LWS_ACTIVE_CONN_TLS_MASK) ==
+				(wsi->use_ssl & LWS_ACTIVE_CONN_TLS_MASK) &&
+#endif
+		    w->cli_hostname_copy && !strcmp(name, w->cli_hostname_copy) &&
+		    lws_client_h1_conn_known(w))
+			return 1;
+	} lws_end_foreach_dll(d);
+
+	return 0;
+}
+
+/* Can it be given a request right now? */
+static int
+lws_client_h1_conn_free(struct lws *w)
+{
+	if (w->keepalive_rejected)
+		return 0;
+
+	/*
+	 * If its user is hearing that its response is complete, it can have a
+	 * request as soon as he returns.  That is when he makes his next one,
+	 * which would open another connection each time otherwise.
+	 */
+	return lwsi_state(w) == LRS_IDLING ||
+	       (w->client_txn_completing && !w->dll2_cli_txn_queue_owner.count);
+}
+#endif
+
 int
 lws_vhost_active_conns(struct lws *wsi, struct lws **nwsi, const char *adsin)
 {
+#if defined(LWS_ROLE_H1)
+	int h1_known = -1; /* not looked yet */
+#endif
 #if defined(LWS_WITH_TLS)
 #if defined(LWS_ROLE_H1)
 	const char *my_alpn = lws_wsi_client_stash_item(wsi, CIS_ALPN,
@@ -829,6 +893,22 @@ lws_vhost_active_conns(struct lws *wsi, struct lws **nwsi, const char *adsin)
 			 */
 			if (w->peer_goaway)
 				continue;
+
+#if defined(LWS_ROLE_H1)
+			/*
+			 * It is busy, and we need not wait for it.  Unless it
+			 * may still turn out to be h2, that we can share: then
+			 * we have to, if no other one shows it will not.
+			 */
+			if (wsi->a.vhost->client_h1_parallel &&
+			    lwsi_role_h1(w) && !lws_client_h1_conn_free(w)) {
+				if (h1_known < 0)
+					h1_known = lws_client_h1_endpoint_known(
+								wsi, adsin);
+				if (h1_known)
+					continue;
+			}
+#endif
 
 			/*
 			 * There's already an active connection.

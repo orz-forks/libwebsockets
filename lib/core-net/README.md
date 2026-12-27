@@ -50,6 +50,19 @@ previous child has finished.
 The process of moving the SSL context and fd etc between the queued wsi continues
 until the queue is all handled.
 
+### several h1 connections side by side
+
+So a response that takes long holds up everything queued behind it, and one that
+does not end, eg, an event stream, does for ever.  If the vhost was created with
+`info.client_h1_parallel`, a request that finds every connection to the endpoint
+busy makes its own instead, and is an "active client connection" like the first.
+There is no limit on how many.  Later requests go on the ones that became idle,
+and those not used again close after their `keep_warm_secs`.
+
+A tls connection does not know if it will be h1 until alpn, and if it is h2
+everybody can share it.  So the first one to an endpoint is still waited for: if
+it is h1, what queued on it is restarted once its request was sent.
+
 ## muxed protocol queueing and stream binding
 
 h2 connections act the same as h1 before the initial connection has been made,

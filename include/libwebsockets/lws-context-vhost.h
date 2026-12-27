@@ -1540,6 +1540,18 @@ struct lws_context_creation_info {
 	uint16_t			mux_reset_window_secs;
 	/**< VHOST: 0 for default (10), the seconds .mux_reset_limit is per */
 
+	uint8_t				client_h1_parallel;
+	/**< VHOST: what a client connection that asks to share one
+	 * (LCCSCF_PIPELINE) does when those to its endpoint are h1 and all busy.
+	 *
+	 * 0, the default: it waits for one.  Each waits for those before it
+	 * then, and one whose response never ends, eg, an event stream, holds
+	 * up all the others.
+	 *
+	 * 1: it opens another one.  There is no limit on how many.  Until the
+	 * first connection to a tls endpoint knows if the server speaks h2, the
+	 * others still wait for it. */
+
 	uint8_t				ss_proxy_tcp_allow_remote;
 	/**< CONTEXT: 0 (the default), or 1 to let an SS proxy listening on
 	 * tcp (lws_ss_proxy_create() with a port) bind to an address that is

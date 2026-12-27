@@ -956,6 +956,7 @@ struct lws_vhost {
 	/* h2 / h3 streams reset per connection, see lws_mux_reset_budget_t */
 	uint16_t mux_reset_limit; /* or LWS_MUX_RESET_LIMIT_NONE */
 	uint16_t mux_reset_window_secs;
+	uint8_t client_h1_parallel; /* 0 = all queue on a single h1 one */
 };
 
 #if defined(LWS_WITH_DHT)
@@ -1498,6 +1499,8 @@ struct lws {
 	unsigned int			keepalive_rejected:1;
 	unsigned int			redirected_to_get:1;
 	unsigned int			client_pipeline:1;
+	unsigned int			client_txn_completing:1; /* its user is
+							* hearing COMPLETED */
 	unsigned int			client_mux_substream:1;
 	unsigned int			client_subsequent_mime_part:1;
 	unsigned int                    client_no_follow_redirect:1;

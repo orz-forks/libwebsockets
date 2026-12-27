@@ -274,6 +274,7 @@ lws_create_vhost(struct lws_context *context,
 	vh->max_http_body_size		= info->max_http_body_size;
 	vh->http_body_min_rate		= info->http_body_min_rate ?
 					  info->http_body_min_rate : 500;
+	vh->client_h1_parallel		= info->client_h1_parallel;
 	vh->http_body_grace_secs	= info->http_body_grace_secs ?
 					  info->http_body_grace_secs : 20;
 	vh->http_response_stall_secs	= info->http_response_stall_secs;

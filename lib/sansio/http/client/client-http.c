@@ -809,6 +809,9 @@ lws_h1_client_issue_handshake(struct lws *wsi)
 	return lws_h1_client_request_sent(wsi) ? -1 : 0;
 }
 
+static void
+lws_client_restart_queued(struct lws *wsi, char pipeline);
+
 /*
  * The client's transport is up (IO's connect and tls are done): an h2
  * connection, by alpn or prior knowledge, sends its preface; an h1 one its
@@ -827,8 +830,20 @@ lws_h1_client_transport_up(struct lws *wsi, const lws_sockaddr46 *peer)
 		return lws_h2_client_transport_up(wsi, peer);
 #endif
 
-	return lws_h1_client_issue_handshake(wsi) ? LWS_HPI_RET_PLEASE_CLOSE_ME :
-						    LWS_HPI_RET_HANDLED;
+	if (lws_h1_client_issue_handshake(wsi))
+		return LWS_HPI_RET_PLEASE_CLOSE_ME;
+
+	if (wsi->a.vhost->client_h1_parallel) {
+		/*
+		 * It is h1: those that waited to know if it would be h2 need
+		 * not wait for the response too
+		 */
+		lws_vhost_lock(wsi->a.vhost);
+		lws_client_restart_queued(wsi, 1);
+		lws_vhost_unlock(wsi->a.vhost);
+	}
+
+	return LWS_HPI_RET_HANDLED;
 }
 
 /*
@@ -955,9 +970,13 @@ lws_http_transaction_completed_client(struct lws *wsi)
 	wsi->http.proxy_clientside = 0;
 #endif
 
-	if (user_callback_handle_rxflow(wsi->a.protocol->callback, wsi,
+	/* what he requests from there can go on this connection */
+	wsi->client_txn_completing = !cut;
+	n = user_callback_handle_rxflow(wsi->a.protocol->callback, wsi,
 					LWS_CALLBACK_COMPLETED_CLIENT_HTTP,
-					wsi->user_space, NULL, 0)) {
+					wsi->user_space, NULL, 0);
+	wsi->client_txn_completing = 0;
+	if (n) {
 		lwsl_debug("%s: Completed call returned nonzero (role 0x%lx)\n",
 			   __func__, (unsigned long)lwsi_role(wsi));
 		return -1;
@@ -1650,10 +1669,10 @@ lws_client_drop_interim_response(struct lws *wsi)
 }
 
 /*
- * A guy that was queued on a connection that turned out not to be kept alive
+ * A guy that was queued on a connection that turned out not to be his
  * has never had a connection of his own.  Restart him from connect2, where
  * he will make one.  This runs from the event loop, not from inside the
- * leader's handshake interpretation that dequeued him, and if the connect
+ * leader's handling that dequeued him, and if the connect
  * fails, he is closed and his user is told.
  */
 static void
@@ -1676,6 +1695,58 @@ lws_client_restart_dequeued(lws_sorted_usec_list_t *sul)
 				   "restart dequeued: no ah");
 		break;
 	}
+}
+
+/*
+ * Whoever is queued on wsi will not go on its connection: they all start over.
+ * With pipeline 0 each makes his own then, otherwise he looks for one to share
+ * again.  The caller holds the vhost lock.
+ */
+static void
+lws_client_restart_queued(struct lws *wsi, char pipeline)
+{
+	/*
+	 * The role the restarted guys go back to... this has to be computed
+	 * outside the event macro's argument list, MSVC rejects #if inside one
+	 * (C5101)
+	 */
+	const struct lws_role_ops *rops =
+#if defined(LWS_ROLE_H1)
+					   &role_ops_h1;
+#elif defined(LWS_ROLE_H2)
+					   &role_ops_h2;
+#elif defined(LWS_ROLE_H3)
+					   &role_ops_h3;
+#else
+					   NULL;
+#endif
+
+	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
+			lws_dll2_get_head(&wsi->dll2_cli_txn_queue_owner)) {
+		struct lws *ww = lws_container_of(d, struct lws,
+						  dll2_cli_txn_queue);
+
+		/* remove him from our queue */
+		lws_dll2_remove(&ww->dll2_cli_txn_queue);
+		if (!pipeline)
+			ww->client_pipeline = 0;
+
+		/* go back to "trying to connect" state */
+		lws_wsi_event_role(ww, LWS_WSIEV_RESTART, rops);
+		/*
+		 * Keep his user_space: it is his user's, and the restart still
+		 * reports to it
+		 */
+		if (ww->close_decided)
+			/*
+			 * His close (eg, an abort) is already armed on his
+			 * sul_timeout: don't restart him, let it close him
+			 */
+			continue;
+
+		lws_sul_schedule(ww->a.context, ww->tsi, &ww->sul_timeout,
+				 lws_client_restart_dequeued, 1);
+	} lws_end_foreach_dll_safe(d, d1);
 }
 
 /*
@@ -2063,22 +2134,6 @@ lws_client_interpret_server_handshake(struct lws *wsi)
 		/* ie, coming to this for the first time */
 		if (wsi->http.conn_type != HTTP_CONNECTION_KEEP_ALIVE) {
 			/*
-			 * The role the restarted guys go back to... this has
-			 * to be computed outside the event macro's argument
-			 * list, MSVC rejects #if inside one (C5101)
-			 */
-			const struct lws_role_ops *rops =
-#if defined(LWS_ROLE_H1)
-						   &role_ops_h1;
-#elif defined(LWS_ROLE_H2)
-						   &role_ops_h2;
-#elif defined(LWS_ROLE_H3)
-						   &role_ops_h3;
-#else
-						   NULL;
-#endif
-
-			/*
 			 * Ugh... now the main http connection has seen
 			 * both sides, we learn the server doesn't
 			 * support keepalive.
@@ -2095,36 +2150,7 @@ lws_client_interpret_server_handshake(struct lws *wsi)
 			wsi->keepalive_rejected = 1;
 
 			lws_vhost_lock(wsi->a.vhost);
-			lws_start_foreach_dll_safe(struct lws_dll2 *,
-						   d, d1,
-			  lws_dll2_get_head(&wsi->dll2_cli_txn_queue_owner)) {
-				struct lws *ww = lws_container_of(d,
-					struct lws,
-					dll2_cli_txn_queue);
-
-				/* remove him from our queue */
-				lws_dll2_remove(&ww->dll2_cli_txn_queue);
-				/* give up on pipelining */
-				ww->client_pipeline = 0;
-
-				/* go back to "trying to connect" state */
-				lws_wsi_event_role(ww, LWS_WSIEV_RESTART, rops);
-				/*
-				 * Keep his user_space: it is his user's, and
-				 * the restart still reports to it
-				 */
-				if (ww->close_decided)
-					/*
-					 * His close (eg, an abort) is already
-					 * armed on his sul_timeout: don't
-					 * restart him, let it close him
-					 */
-					continue;
-
-				lws_sul_schedule(ww->a.context, ww->tsi,
-						 &ww->sul_timeout,
-						 lws_client_restart_dequeued, 1);
-			} lws_end_foreach_dll_safe(d, d1);
+			lws_client_restart_queued(wsi, 0);
 			lws_vhost_unlock(wsi->a.vhost);
 		}
 	}

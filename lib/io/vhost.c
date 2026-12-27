@@ -233,6 +233,7 @@ lws_create_vhost(struct lws_context *context,
 		vh->connect_timeout_secs = (int)info->connect_timeout_secs;
 	else
 		vh->connect_timeout_secs = 20;
+	vh->connect_timeout_tls = info->connect_timeout_tls;
 #endif
 	/* apply the context default lws_retry */
 

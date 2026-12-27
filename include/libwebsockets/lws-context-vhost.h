@@ -837,7 +837,7 @@ struct lws_context_creation_info {
 	unsigned int connect_timeout_secs;
 	/**< VHOST: client connections have this long to find a working server
 	 * from the DNS results, or the whole connection times out.  If zero,
-	 * a default timeout is used */
+	 * a default timeout is used.  See also .connect_timeout_tls */
 	int bind_iface;
 	/**< VHOST: nonzero to strictly bind sockets to the interface name in
 	 * .iface (eg, "eth2"), using SO_BIND_TO_DEVICE.
@@ -1630,6 +1630,15 @@ struct lws_context_creation_info {
 	 * RFC 9110 7.8 has it.  LWS_CALLBACK_HTTP_CONFIRM_UPGRADE only comes where
 	 * the upgrade is possible, and returning > 0 from it means that the app
 	 * doesn't want it, not that the app has answered. */
+
+	uint8_t				connect_timeout_tls;
+	/**< VHOST: how long the tls handshake of a client connection may take.
+	 *
+	 * 0, the default: .timeout_secs, on top of what the connect took.
+	 *
+	 * 1: .connect_timeout_secs is for the connect and the handshake together.
+	 * With a proxy it starts again for the handshake, once the proxy has
+	 * connected us. */
 
 	uint8_t				no_extended_connect;
 	/**< VHOST: if a server's h2 and h3 connections can carry ws, and h3 also

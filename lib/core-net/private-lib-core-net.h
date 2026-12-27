@@ -973,6 +973,7 @@ struct lws_vhost {
 	uint16_t mux_reset_limit; /* or LWS_MUX_RESET_LIMIT_NONE */
 	uint16_t mux_reset_window_secs;
 	uint8_t client_h1_parallel; /* 0 = all queue on a single h1 one */
+	uint8_t connect_timeout_tls; /* 1 = connect_timeout_secs has the tls too */
 	uint8_t client_any_http_method; /* 1 = "RAW" etc are http too */
 	uint8_t server_any_http_method; /* 1 = the app gets any token */
 	uint8_t server_raw_uri; /* 1 = the app gets it undecoded */

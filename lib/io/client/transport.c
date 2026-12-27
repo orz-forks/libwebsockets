@@ -163,8 +163,17 @@ lws_client_transport_connected(struct lws *wsi)
 			 * transport stage carries it on as the socket becomes
 			 * readable or writable, under a timeout
 			 */
-			lws_set_timeout(wsi, PENDING_TIMEOUT_SENT_CLIENT_HANDSHAKE,
+			if (!wsi->a.vhost->connect_timeout_tls)
+				lws_set_timeout(wsi,
+					PENDING_TIMEOUT_SENT_CLIENT_HANDSHAKE,
 					(int)wsi->a.context->timeout_secs);
+			else
+				/* the connect's goes on, if it's not a tunnel */
+				if (wsi->pending_timeout !=
+				    PENDING_TIMEOUT_AWAITING_CONNECT_RESPONSE)
+					lws_set_timeout(wsi,
+					  PENDING_TIMEOUT_SENT_CLIENT_HANDSHAKE,
+					  wsi->a.vhost->connect_timeout_secs);
 
 			return 0;
 		default:

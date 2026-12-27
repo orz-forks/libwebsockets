@@ -2517,6 +2517,14 @@ lws_wsi_mux_body_unanswered(struct lws *nwsi)
 void
 lws_wsi_mux_client_idle_check(struct lws *nwsi)
 {
+	if (nwsi && nwsi->peer_goaway && !lwsi_close_started(nwsi) &&
+	    !lws_wsi_mux_has_request_stream(nwsi)) {
+		/* what the server took is done, and it takes no more */
+		lws_set_timeout(nwsi, PENDING_TIMEOUT_CLIENT_CONN_IDLE,
+				LWS_TO_KILL_ASYNC);
+		return;
+	}
+
 	if (!nwsi || !lwsi_role_client(nwsi) || !lws_wsi_is_mux_nwsi(nwsi) ||
 	    lwsi_state(nwsi) != LRS_ESTABLISHED ||
 	    lwsi_close_started(nwsi) || lwsi_skt_unusable(nwsi) ||
@@ -2725,6 +2733,81 @@ int lws_wsi_txc_report_manual_txcr_in(struct lws *wsi, int32_t bump) {
 }
 
 #if defined(LWS_WITH_CLIENT)
+
+/*
+ * A request the server says it did not process, nor will: close it, having it
+ * tell that to whoever made it, who can make it again whatever it asks for
+ * (RFC 9113 8.7, RFC 9114 4.1.1)
+ */
+static void
+lws_wsi_mux_refused(struct lws *w)
+{
+#if defined(LWS_ROLE_H2)
+	w->h2.peer_rst_status = H2_ERR_REFUSED_STREAM;
+#endif
+	lws_wsi_close_cause_set(w, "refused by GOAWAY", 0);
+#if defined(LWS_ROLE_H3)
+	/* one lws may send again by itself restarts from its close */
+	lws_h3_client_retry(w);
+#endif
+	/* nothing more is to go out on it, so nothing to flush first */
+	lwsi_set_skt_unusable(w, 1);
+	lws_close_free_wsi(w, LWS_CLOSE_STATUS_NOSTATUS, "refused by GOAWAY");
+}
+
+/*
+ * The server sent GOAWAY, without an error: it takes no more requests on this
+ * client connection.  It goes on to answer those on streams below refused_sid.
+ * Those above it has not processed, nor will it, and the same goes for any that
+ * has not gone out yet (RFC 9113 6.8, RFC 9114 5.2).
+ *
+ * Returns nonzero if that leaves no request on the connection.
+ */
+int
+lws_wsi_mux_goaway(struct lws *nwsi, uint64_t refused_sid)
+{
+	struct lws_dll2 *q;
+	struct lws *found;
+
+	nwsi->peer_goaway = 1;
+
+	/*
+	 * Closing one calls its user back, who may do anything to the others:
+	 * start again from the head each time
+	 */
+	do {
+		found = NULL;
+		lws_start_foreach_dll(struct lws_dll2 *, d,
+				lws_dll2_get_head(&nwsi->mux.child_list_owner)) {
+			struct lws *w = lws_container_of(d, struct lws,
+							 mux.sibling_list);
+
+			if (lwsi_close(w) >= LCS_DEAD_SOCKET ||
+#if defined(LWS_ROLE_QUIC)
+			    /* h3's control and qpack streams are no requests */
+			    (w->quic.qs && (w->quic.qs->stream_id & 2)) ||
+#endif
+			    (w->mux.my_sid < refused_sid &&
+			     lwsi_state(w) != LRS_H2_WAITING_TO_SEND_HEADERS))
+				continue;
+
+			found = w;
+			break;
+		} lws_end_foreach_dll(d);
+
+		if (found)
+			lws_wsi_mux_refused(found);
+	} while (found);
+
+	/* ... and the ones waiting for a stream */
+	while ((q = lws_dll2_get_head(&nwsi->dll2_cli_txn_queue_owner))) {
+		lws_dll2_remove(q);
+		lws_wsi_mux_refused(lws_container_of(q, struct lws,
+						     dll2_cli_txn_queue));
+	}
+
+	return !lws_wsi_mux_has_request_stream(nwsi);
+}
 
 int lws_wsi_mux_apply_queue(struct lws *wsi) {
 	/* we have a transaction queue that wants to pipeline */

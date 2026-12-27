@@ -3361,6 +3361,28 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 			  (unsigned int)h2n->goaway_last_sid,
 			  (unsigned int)h2n->goaway_err, h2n->goaway_str);
 
+#if defined(LWS_WITH_CLIENT)
+		if (lwsi_role_client(wsi) && h2n->length >= 8 &&
+		    h2n->goaway_err == H2_ERR_NO_ERROR) {
+			if (!lws_wsi_client_nwsi_migrated(wsi))
+				/* the one request is still on the connection */
+				wsi->h2.peer_rst_status = H2_ERR_REFUSED_STREAM;
+
+			/* the top bit is reserved */
+			if (!lws_wsi_mux_goaway(wsi,
+				(uint64_t)(h2n->goaway_last_sid & 0x7fffffffu) + 1))
+				/* the server answers what is left, then closes */
+				break;
+		}
+#endif
+		/*
+		 * With an error, there is no telling which requests it had
+		 * processed: one of them may be what it did not like
+		 */
+		lws_wsi_close_cause_set(wsi, h2n->goaway_err ?
+					"peer GOAWAY, error" : "peer GOAWAY",
+					(int)h2n->goaway_err);
+
 		return 1;
 
 	case LWS_H2_FRAME_TYPE_RST_STREAM:

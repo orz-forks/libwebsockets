@@ -147,6 +147,9 @@ lws_h3_stream_qpack_release(struct lws *wsi);
  */
 void
 lws_h3_client_retry_unanswered(struct lws *nwsi);
+/* the same, for one request the server's GOAWAY says it did not process */
+void
+lws_h3_client_retry(struct lws *w);
 #endif
 
 extern const struct lws_role_ops role_ops_h3;

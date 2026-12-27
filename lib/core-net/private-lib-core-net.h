@@ -1516,6 +1516,8 @@ struct lws {
 	unsigned int			client_has_body:1;
 	/* h2 network connection: the peer left our validity PING unanswered */
 	unsigned int			peer_silent:1;
+	/* h2 / h3 network connection: the peer takes no more requests on it */
+	unsigned int			peer_goaway:1;
 #if defined(LWS_CLIENT_HTTP_PROXYING)
 	/* where lws_client_tunnel_rx() got to in the proxy's CONNECT reply */
 	unsigned int			proxy_reply_status_ok:1;
@@ -1826,6 +1828,8 @@ lws_wsi_socket_owner(struct lws *wsi);
     (defined(LWS_ROLE_H2) || defined(LWS_ROLE_MQTT) || defined(LWS_ROLE_QUIC))
 void
 lws_wsi_mux_client_idle_check(struct lws *nwsi);
+int
+lws_wsi_mux_goaway(struct lws *nwsi, uint64_t refused_sid);
 
 /*
  * Give the transactions queued on a client mux connection a deadline while

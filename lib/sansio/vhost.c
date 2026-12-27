@@ -822,6 +822,15 @@ lws_vhost_active_conns(struct lws *wsi, struct lws **nwsi, const char *adsin)
 			/* same endpoint port */
 
 			/*
+			 * The server takes no more requests on this one, and
+			 * finishes those it has.  That can take as long as an
+			 * event stream lasts: those made meanwhile share
+			 * another connection.
+			 */
+			if (w->peer_goaway)
+				continue;
+
+			/*
 			 * There's already an active connection.
 			 *
 			 * The server may have told the existing active

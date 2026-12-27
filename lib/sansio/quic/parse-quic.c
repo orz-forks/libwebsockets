@@ -1317,6 +1317,24 @@ bail:
 }
 
 /*
+ * The peer ended our request's stream.  H3_REQUEST_REJECTED says it did not
+ * process it (RFC 9114 4.1.1), as REFUSED_STREAM does on h2, by which name the
+ * user can ask for it, see lws_h2_get_peer_rst_status()
+ */
+static void
+lws_quic_note_refused(struct lws *child, uint64_t app_err_code)
+{
+#if defined(LWS_ROLE_H3) && defined(LWS_ROLE_H2)
+	if (child->role_ops == &role_ops_h3 && lwsi_role_client(child) &&
+	    app_err_code == LWS_H3_REQUEST_REJECTED)
+		child->h2.peer_rst_status = H2_ERR_REFUSED_STREAM;
+#else
+	(void)child;
+	(void)app_err_code;
+#endif
+}
+
+/*
  * Parses QUIC frames from a decrypted payload and routes them.
  */
 int
@@ -1546,6 +1564,7 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 					 * (G-647)
 					 */
 					over = lws_quic_reset_budget_spend(nwsi, child);
+					lws_quic_note_refused(child, app_err_code);
 					lws_close_free_wsi(child, LWS_CLOSE_STATUS_ABNORMAL_CLOSE, "quic reset stream");
 					break;
 				}
@@ -1675,6 +1694,7 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 					lwsi_set_skt_unusable(child, 1);
 					/* as for RESET_STREAM (G-647) */
 					over = lws_quic_reset_budget_spend(nwsi, child);
+					lws_quic_note_refused(child, app_err_code);
 					lws_close_free_wsi(child, LWS_CLOSE_STATUS_ABNORMAL_CLOSE, "quic stop sending");
 					break;
 				}

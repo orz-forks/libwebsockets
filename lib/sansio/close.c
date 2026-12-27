@@ -325,7 +325,7 @@ __lws_reset_wsi(struct lws *wsi)
 	wsi->redirected_to_get = wsi->client_pipeline =
 	wsi->client_mux_substream = wsi->client_subsequent_mime_part =
 	wsi->tls_session_reused = wsi->perf_done = wsi->peer_silent =
-	wsi->client_has_body =
+	wsi->client_has_body = wsi->peer_goaway =
 		wsi->tried_quic = 0;
 
 	wsi->immortal_substream_count = 0;

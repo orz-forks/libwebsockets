@@ -4390,8 +4390,9 @@ lws_h3_rx_goaway(struct lws *wsi, uint64_t id)
 	h3n->goaway_rx = 1;
 	h3n->goaway_id = id;
 
-	/* a new request must not join a connection that is going */
-	nwsi->keepalive_rejected = 1;
+	if (lws_wsi_mux_goaway(nwsi, id))
+		lws_set_timeout(nwsi, PENDING_TIMEOUT_CLIENT_CONN_IDLE,
+				LWS_TO_KILL_ASYNC);
 
 	return 0;
 }
@@ -4411,9 +4412,47 @@ lws_h3_rx_goaway(struct lws *wsi, uint64_t id)
  *
  *  - and it did not go again already: it is retried once.
  *
- * Anything else ends with the connection as before.  The wsi is reset onto
- * the connect path, which its close then hands it to.
+ * Anything else ends with the connection as before, or for one that a GOAWAY
+ * refuses, as soon as that comes (lws_wsi_mux_goaway()).  The wsi is reset
+ * onto the connect path, which its close then hands it to.
  */
+void
+lws_h3_client_retry(struct lws *w)
+{
+	const char *meth, *path, *host, *ads;
+
+	if (!w->client_mux_substream || w->client_request_retried ||
+	    !w->quic.qs || w->quic.qs->is_unidirectional ||
+	    (lwsi_state(w) != LRS_WAITING_SERVER_REPLY &&
+	     lwsi_state(w) != LRS_H2_WAITING_TO_SEND_HEADERS) ||
+	    /* its reply came, it is only waiting to be decoded */
+	    !lws_dll2_is_detached(&w->h3.qpack_blocked))
+		return;
+
+	meth = lws_wsi_client_stash_item(w, CIS_METHOD,
+					 _WSI_TOKEN_CLIENT_METHOD);
+	if (!meth || (strcmp(meth, "GET") && strcmp(meth, "HEAD")))
+		return;
+
+	path = lws_wsi_client_stash_item(w, CIS_PATH, _WSI_TOKEN_CLIENT_URI);
+	host = lws_wsi_client_stash_item(w, CIS_HOST, _WSI_TOKEN_CLIENT_HOST);
+	ads = lws_wsi_client_stash_item(w, CIS_ADDRESS,
+					_WSI_TOKEN_CLIENT_PEER_ADDRESS);
+	if (!ads)
+		ads = host;
+	if (!path || !host || !ads)
+		return;
+
+	/* not after the reset: the strings may be in what it frees */
+	lwsl_wsi_notice(w, "%s left unanswered by the server, "
+			   "sending it again", meth);
+	w->client_request_retried = 1;
+	if (!lws_client_reset(&w, !!(w->flags & LCCSCF_USE_SSL), ads,
+			      w->c_port, path, host, NULL, 1))
+		/* it closes, as before */
+		lwsl_wsi_notice(w, "unable to send it again");
+}
+
 void
 lws_h3_client_retry_unanswered(struct lws *nwsi)
 {
@@ -4431,41 +4470,9 @@ lws_h3_client_retry_unanswered(struct lws *nwsi)
 			lws_dll2_get_head(&nwsi->mux.child_list_owner)) {
 		struct lws *w = lws_container_of(d, struct lws,
 						 mux.sibling_list);
-		const char *meth, *path, *host, *ads;
 
-		if (!w->client_mux_substream || w->client_request_retried ||
-		    !w->quic.qs || w->quic.qs->is_unidirectional ||
-		    (lwsi_state(w) != LRS_WAITING_SERVER_REPLY &&
-		     lwsi_state(w) != LRS_H2_WAITING_TO_SEND_HEADERS) ||
-		    /* its reply came, it is only waiting to be decoded */
-		    !lws_dll2_is_detached(&w->h3.qpack_blocked) ||
-		    (h3n->goaway_rx && w->quic.qs->stream_id < h3n->goaway_id))
-			continue;
-
-		meth = lws_wsi_client_stash_item(w, CIS_METHOD,
-						 _WSI_TOKEN_CLIENT_METHOD);
-		if (!meth || (strcmp(meth, "GET") && strcmp(meth, "HEAD")))
-			continue;
-
-		path = lws_wsi_client_stash_item(w, CIS_PATH,
-						 _WSI_TOKEN_CLIENT_URI);
-		host = lws_wsi_client_stash_item(w, CIS_HOST,
-						 _WSI_TOKEN_CLIENT_HOST);
-		ads = lws_wsi_client_stash_item(w, CIS_ADDRESS,
-						_WSI_TOKEN_CLIENT_PEER_ADDRESS);
-		if (!ads)
-			ads = host;
-		if (!path || !host || !ads)
-			continue;
-
-		/* not after the reset: the strings may be in what it frees */
-		lwsl_wsi_notice(w, "%s left unanswered by the server, "
-				   "sending it again", meth);
-		w->client_request_retried = 1;
-		if (!lws_client_reset(&w, !!(w->flags & LCCSCF_USE_SSL), ads,
-				      w->c_port, path, host, NULL, 1))
-			/* it closes with the connection, as before */
-			lwsl_wsi_notice(w, "unable to send it again");
+		if (!h3n->goaway_rx || w->mux.my_sid >= h3n->goaway_id)
+			lws_h3_client_retry(w);
 	} lws_end_foreach_dll_safe(d, d1);
 }
 #endif

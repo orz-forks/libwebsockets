@@ -640,6 +640,40 @@ lws_h2_issue_preface(struct lws *wsi)
 	return 0;
 }
 
+/*
+ * A peer that has us answer it faster than it reads the answers, eg, with
+ * PINGs (CVE-2019-9512), must not make us queue them without end.
+ *
+ * What a client sends about its own streams is not that: there's at most one
+ * WINDOW_UPDATE and one RST_STREAM waiting for each, and it's our app that
+ * opens them, however many it likes, or drops them all at once.
+ */
+#define LWS_H2_MAX_PENDING_PPS 50
+
+static int
+lws_h2_pps_counts(struct lws *nwsi, const struct lws_h2_protocol_send *pps)
+{
+	return !lwsi_role_client(nwsi) ||
+	       (pps->type != LWS_H2_PPS_UPDATE_WINDOW &&
+		pps->type != LWS_H2_PPS_RST_STREAM);
+}
+
+static int
+lws_h2_pps_too_many(struct lws *nwsi)
+{
+	int n = 0;
+
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&nwsi->h2.h2n->pps_owner)) {
+		if (lws_h2_pps_counts(nwsi, lws_container_of(d,
+				struct lws_h2_protocol_send, list)) &&
+		    ++n == LWS_H2_MAX_PENDING_PPS)
+			return 1;
+	} lws_end_foreach_dll(d);
+
+	return 0;
+}
+
 void
 lws_pps_schedule(struct lws *wsi, struct lws_h2_protocol_send *pps)
 {
@@ -652,8 +686,8 @@ lws_pps_schedule(struct lws *wsi, struct lws_h2_protocol_send *pps)
 		return;
 	}
 
-	if (pps->type != LWS_H2_PPS_GOAWAY &&
-	    lws_dll2_count(&h2n->pps_owner) >= 50) {
+	if (pps->type != LWS_H2_PPS_GOAWAY && lws_h2_pps_counts(nwsi, pps) &&
+	    lws_h2_pps_too_many(nwsi)) {
 		lwsl_warn("%s: too many pending protocol sends (%u), dropping conn\n",
 			  __func__, (unsigned int)lws_dll2_count(&h2n->pps_owner));
 		lws_free(pps);

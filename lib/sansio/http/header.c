@@ -1707,9 +1707,9 @@ lws_client_stash_to_headers(struct lws *wsi)
 
 	wsi->a.opaque_user_data = stash->opaque_user_data;
 
-	if ((stash->cis[CIS_METHOD] && (!strcmp(stash->cis[CIS_METHOD], "RAW") ||
-				      !strcmp(stash->cis[CIS_METHOD], "MQTT") ||
-				      !strcmp(stash->cis[CIS_METHOD], "QUIC"))) ||
+	if (lws_client_method_is_role(wsi, stash->cis[CIS_METHOD], "RAW") ||
+	    lws_client_method_is_role(wsi, stash->cis[CIS_METHOD], "MQTT") ||
+	    lws_client_method_is_role(wsi, stash->cis[CIS_METHOD], "QUIC") ||
 	    (stash->cis[CIS_ALPN] && !strcmp(stash->cis[CIS_ALPN], "h3")))
 		return 0;
 

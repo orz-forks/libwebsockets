@@ -78,6 +78,26 @@ lws_role_call_alpn_negotiated(struct lws *wsi, const char *alpn)
 }
 
 #if defined(LWS_WITH_CLIENT)
+/* nonzero if a client connection with this .method is an http request */
+int
+lws_client_method_is_http(struct lws *wsi, const char *method)
+{
+	return method && (wsi->a.vhost->client_any_http_method ||
+			  _lws_is_http_method(method));
+}
+
+/*
+ * Nonzero if the .method of a client connection asks for \p role, eg, "RAW",
+ * rather than being an http method that happens to have the same name
+ */
+int
+lws_client_method_is_role(struct lws *wsi, const char *method,
+			  const char *role)
+{
+	return method && !wsi->a.vhost->client_any_http_method &&
+	       !strcmp(method, role);
+}
+
 int
 lws_role_call_client_bind(struct lws *wsi,
 			  const struct lws_client_connect_info *i)

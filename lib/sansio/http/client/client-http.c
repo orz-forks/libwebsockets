@@ -2972,7 +2972,7 @@ lws_generate_client_handshake(struct lws *wsi, char *pkt, size_t pkt_len)
 		wsi->do_ws = 0;
 	}
 
-	if (!strcmp(meth, "RAW")) {
+	if (lws_client_method_is_role(wsi, meth, "RAW")) {
 		lws_set_timeout(wsi, NO_PENDING_TIMEOUT, 0);
 		lwsl_notice("client transition to raw\n");
 

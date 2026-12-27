@@ -6646,7 +6646,7 @@ rops_client_bind_quic(struct lws *wsi, const struct lws_client_connect_info *i)
 		return 0;
 	}
 
-	if ((i->method && !strcmp(i->method, "QUIC")) ||
+	if (lws_client_method_is_role(wsi, i->method, "QUIC") ||
 	    (i->alpn && !strcmp(i->alpn, "h3"))) {
 		struct lws_quic_cid dcid;
 

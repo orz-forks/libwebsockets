@@ -184,7 +184,7 @@ rops_client_bind_mqtt(struct lws *wsi, const struct lws_client_connect_info *i)
 	}
 
 	/* if a recognized mqtt method, bind to it */
-	if (strcmp(i->method, "MQTT"))
+	if (!lws_client_method_is_role(wsi, i->method, "MQTT"))
 		return 0; /* no match */
 
 	/*

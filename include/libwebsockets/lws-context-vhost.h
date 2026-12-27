@@ -1552,6 +1552,19 @@ struct lws_context_creation_info {
 	 * first connection to a tls endpoint knows if the server speaks h2, the
 	 * others still wait for it. */
 
+	uint8_t				client_any_http_method;
+	/**< VHOST: what the .method of a client connection may be.
+	 *
+	 * 0, the default: "GET", "POST", "OPTIONS", "HEAD", "PUT", "PATCH",
+	 * "DELETE" and "CONNECT" make an http request, "RAW", "MQTT" and "QUIC"
+	 * a connection that is not http.  One with any other method, eg,
+	 * "PROPFIND", never connects.
+	 *
+	 * 1: every method makes an http request.  "RAW", "MQTT" and "QUIC" are
+	 * no exception, so the method can come from somewhere that knows nothing
+	 * of lws.  One that is not a token (RFC 9110 5.6.2), and so would break
+	 * the request line, fails the connect call. */
+
 	uint8_t				ss_proxy_tcp_allow_remote;
 	/**< CONTEXT: 0 (the default), or 1 to let an SS proxy listening on
 	 * tcp (lws_ss_proxy_create() with a port) bind to an address that is

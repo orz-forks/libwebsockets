@@ -957,6 +957,7 @@ struct lws_vhost {
 	uint16_t mux_reset_limit; /* or LWS_MUX_RESET_LIMIT_NONE */
 	uint16_t mux_reset_window_secs;
 	uint8_t client_h1_parallel; /* 0 = all queue on a single h1 one */
+	uint8_t client_any_http_method; /* 1 = "RAW" etc are http too */
 };
 
 #if defined(LWS_WITH_DHT)
@@ -2260,6 +2261,13 @@ __lws_vhost_unbind_wsi(struct lws *wsi); /* req cx + vh lock */
 int
 lws_role_call_client_bind(struct lws *wsi,
 			  const struct lws_client_connect_info *i);
+int
+_lws_is_http_method(const char *method);
+int
+lws_client_method_is_http(struct lws *wsi, const char *method);
+int
+lws_client_method_is_role(struct lws *wsi, const char *method,
+			  const char *role);
 void
 lws_remove_child_from_any_parent(struct lws *wsi);
 

@@ -346,8 +346,8 @@ lws_client_connect_2_dnsreq_MAY_CLOSE_WSI(struct lws *wsi)
 	}
 
 	/* only pipeline things we associate with being a stream */
-	if (meth && !_lws_is_http_method(meth) && strcmp(meth, "RAW")  &&
-		strcmp(meth, "UDP") && strcmp(meth, "MQTT"))
+	if (meth && !lws_client_method_is_http(wsi, meth) &&
+	    strcmp(meth, "RAW") && strcmp(meth, "UDP") && strcmp(meth, "MQTT"))
 		goto solo;
 
 	if (!adsin)
@@ -414,8 +414,8 @@ solo:
 	 * piggyback on our transaction queue
 	 */
 
-	if (meth && (!strcmp(meth, "RAW") || _lws_is_http_method(meth) ||
-		     !strcmp(meth, "MQTT")) &&
+	if (meth && (!strcmp(meth, "RAW") || !strcmp(meth, "MQTT") ||
+		     lws_client_method_is_http(wsi, meth)) &&
 	    /*
 	     * lws_vhost_active_conns() matches candidates against our
 	     * cli_hostname_copy, so we may only offer ourselves as a target

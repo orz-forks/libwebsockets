@@ -1624,6 +1624,22 @@ _lws_is_http_method(const char *method)
 	return 0;
 }
 
+/* RFC 9110 5.6.2: what a method has to be */
+static int
+lws_h1_is_token(const char *s)
+{
+	if (!*s)
+		return 0;
+
+	for (; *s; s++)
+		if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') ||
+		      (*s >= '0' && *s <= '9') ||
+		      strchr("!#$%&'*+-.^_`|~", *s)))
+			return 0;
+
+	return 1;
+}
+
 static int
 rops_client_bind_h1(struct lws *wsi, const struct lws_client_connect_info *i)
 {
@@ -1694,8 +1710,15 @@ rops_client_bind_h1(struct lws *wsi, const struct lws_client_connect_info *i)
 	}
 
 	/* if a recognized http method, bind to it */
-	if (_lws_is_http_method(i->method))
+	if (lws_client_method_is_http(wsi, i->method)) {
+		if (!lws_h1_is_token(i->method)) {
+			lwsl_wsi_err(wsi, "http method is not a token");
+
+			goto fail_wsi;
+		}
+
 		goto bind_h1;
+	}
 
 	/* other roles may bind to it */
 

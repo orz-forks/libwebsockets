@@ -579,8 +579,8 @@ __lws_client_connect_via_info(const struct lws_client_connect_info *i)
 					     i->uri_replace_to);
 #endif
 
-	if ((i->method && (!strcmp(i->method, "RAW") ||
-			  !strcmp(i->method, "QUIC"))) ||
+	if (lws_client_method_is_role(wsi, i->method, "RAW") ||
+	    lws_client_method_is_role(wsi, i->method, "QUIC") ||
 	    (alpn && !strcmp(alpn, "h3"))) {
 
 		/*

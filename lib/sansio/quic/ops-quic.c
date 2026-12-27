@@ -6178,6 +6178,21 @@ rops_tx_sent_quic(struct lws *wsi, int n)
 }
 
 /*
+ * What flow control credit cr leaves for payload, once h3 framed it: a DATA or
+ * HEADERS frame's type and length are at most 9 bytes.  If we didn't subtract
+ * them, a caller would read cr bytes of payload and have more than cr to write,
+ * which is a problem with what can't be read again.
+ */
+static int
+lws_quic_credit_payload(int cr)
+{
+	if (cr < 3)
+		return 0;
+
+	return cr > 9 ? cr - 9 : cr - 2;
+}
+
+/*
  * Is there a stream that asked for a turn and could use it now?  One whose
  * credit from the peer, or the connection's, is used up waits for more of it,
  * not for the socket: the credit asks for its turn again when it comes.
@@ -6244,6 +6259,16 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 	if (qn->handshake_done ||
 	    qn->early_data_status == LWS_0RTT_STATUS_ATTEMPTED ||
 	    qn->early_data_status == LWS_0RTT_STATUS_ACCEPTED) {
+		/*
+		 * Quic's own limits held what is pending: nothing a stream
+		 * wrote now could go, and its asking for another turn would
+		 * keep POLLOUT, which a UDP socket always has.  The streams
+		 * have their turn once what holds us ends, behind what is
+		 * pending already.
+		 */
+		if (blocked && !eagain_blocked)
+			goto end_children;
+
 		if (lws_wsi_txc_check_skint(&wsi->txc, (int32_t)wsi->txc.tx_cr))
 			goto end_children;
 		if (nwsi && lws_wsi_txc_check_skint(&nwsi->txc, (int32_t)nwsi->txc.tx_cr))
@@ -6287,12 +6312,6 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 			if (!w->mux.requested_POLLOUT)
 				continue;	/* not interested; leave in place */
 
-			/* fair-share: move this child to the tail before servicing.
-			 * The cached d1 (next) stays valid across the relocate. */
-			lws_dll2_remove(&w->mux.sibling_list);
-			lws_dll2_add_tail(&w->mux.sibling_list,
-					  &wsi->mux.child_list_owner);
-
 			int is_peer_initiated = (w->mux.my_sid & 1) != (qn->is_server ? 1 : 0);
 			int is_unidiri = (w->mux.my_sid & 2);
 			if (is_peer_initiated && is_unidiri) {
@@ -6300,10 +6319,12 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 				continue;
 			}
 
-			int32_t usable_credit = w->txc.tx_cr, conn_cr;
+			int32_t usable_credit = w->txc.tx_cr,
+				stream_credit = w->txc.tx_cr, conn_cr;
 			if (lws_rops_fidx(w->role_ops, LWS_ROPS_tx_credit)) {
 				usable_credit = lws_rops_func_fidx(w->role_ops, LWS_ROPS_tx_credit).
 							tx_credit(w, LWSTXCR_US_TO_PEER, 0);
+				stream_credit = lws_quic_credit_payload(w->txc.tx_cr);
 			}
 
 			/*
@@ -6322,7 +6343,7 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 				conn_cr = nwsi->txc.tx_cr;
 
 			if (lws_wsi_txc_check_skint(&w->txc, w->txc.tx_cr) ||
-			    (usable_credit <= 0 && w->txc.tx_cr < conn_cr)) {
+			    (stream_credit <= 0 && w->txc.tx_cr < conn_cr)) {
 				if (!w->quic.tx_blocked_sent) {
 					struct lws_quic_tx_frame *f_sdb = lws_zalloc(sizeof(*f_sdb), "quic sdb");
 					if (f_sdb) {
@@ -6344,13 +6365,21 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 			}
 
 			/*
-			 * The connection's credit is what is short: no stream can
-			 * write until the peer's MAX_DATA
+			 * The connection's credit is what is short, or its
+			 * congestion window: no stream can write until the
+			 * peer's MAX_DATA, or its ACK.  This one stays where it
+			 * is, to be the first to have its turn then.
 			 */
 			if (usable_credit <= 0 && !lwsi_flushing_to_close(w)) {
 				w->mux.requested_POLLOUT = 1;
 				break;
 			}
+
+			/* fair-share: move this child to the tail before servicing.
+			 * The cached d1 (next) stays valid across the relocate. */
+			lws_dll2_remove(&w->mux.sibling_list);
+			lws_dll2_add_tail(&w->mux.sibling_list,
+					  &wsi->mux.child_list_owner);
 
 			w->mux.requested_POLLOUT = 0;
 
@@ -7930,8 +7959,12 @@ rops_tx_credit_quic(struct lws *wsi, char peer_to_us, int add)
 			 * already committed but not yet on the wire.  Together they
 			 * represent our total debt against the cwnd.
 			 *
-			 * Floor: always allow at least 1 MTU so the stream
-			 * makes progress even when the window is exactly full.
+			 * With the window full, a packet's worth may still be
+			 * queued, so that a whole one is ready to go when an
+			 * ACK opens it.  Not more: given an MTU every time it
+			 * asked, a stream moved all it had to send into
+			 * pending_tx, an MTU a turn, walking all of it above
+			 * for each.
 			 */
 			if (nwsi->quic.qn->cc_state) {
 				struct lws_quic_cc_newreno *cc =
@@ -7939,26 +7972,20 @@ rops_tx_credit_quic(struct lws *wsi, char peer_to_us, int add)
 				size_t debt = cc->bytes_in_flight + queued_bytes;
 				size_t headroom = (cc->cwnd > debt) ? cc->cwnd - debt : 0;
 				if (headroom < mtu)
-					headroom = mtu; /* always allow 1 packet */
+					headroom = queued_bytes < mtu ? mtu : 0;
+				if (!headroom && cr > 0)
+					/*
+					 * As with the peer's credit, who is
+					 * told 0 waits to be made writeable:
+					 * the ACK does it for who asked
+					 */
+					wsi->mux.requested_POLLOUT = 1;
 				if (cr > (int)headroom)
 					cr = (int)headroom;
 			}
 		}
 
-		/*
-		 * Accounts for H3 framing overhead (DATA/HEADERS frame type + length: max 9 bytes).
-		 * If we don't subtract this, the caller reads `cr` bytes of payload, and then
-		 * H3 frames it (adding overhead), resulting in a write request of `cr + overhead` bytes,
-		 * which exceeds the flow control window and blocks, causing issues on non-seekable streams.
-		 */
-		if (cr >= 3) {
-			if (cr > 9)
-				cr -= 9;
-			else
-				cr -= 2;
-		} else {
-			cr = 0;
-		}
+		cr = lws_quic_credit_payload(cr);
 
 		if (!cr && !add)
 			lwsl_debug("rops_tx_credit_quic: US_TO_PEER returning 0: "

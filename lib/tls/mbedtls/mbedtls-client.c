@@ -292,7 +292,20 @@ lws_tls_client_confirm_peer_cert(struct lws *wsi, char *ebuf, size_t ebuf_len)
 		flags = 0;
 
 	if (flags != 0) {
-		mbedtls_x509_crt_verify_info(ebuf, ebuf_len, "  ! ", flags);
+		char *p;
+
+		/*
+		 * This gives " problem\n" for each.  It is to be the reason a
+		 * connection failed: have it in one line, "problem; problem"
+		 */
+		mbedtls_x509_crt_verify_info(ebuf, ebuf_len, " ", flags);
+		for (p = ebuf; *p; p++)
+			if (*p == '\n')
+				*p = ';';
+		if (p != ebuf && p[-1] == ';')
+			p[-1] = '\0';
+		memmove(ebuf, ebuf + 1, strlen(ebuf));
+
 		lwsl_info("%s: cert problem: %s\n", __func__, ebuf);
 #if defined(LWS_WITH_TLS_JIT_TRUST)
 		/*

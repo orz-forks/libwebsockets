@@ -506,7 +506,7 @@ lws_qpack_get_dynamic_entry(struct lws_qpack_context *ctx, int relative_idx);
 
 /*
  * Q-1: a QPACK header name/value string is decoded into a fixed-size buffer
- * (name_buf[128] / val_buf[4096]).  Previously, once the buffer filled, the
+ * (name_buf / val_buf).  Previously, once the buffer filled, the
  * remaining declared str_len bytes were silently dropped while str_pos kept
  * advancing, so an overlong header was emitted *truncated* as if complete --
  * a header-smuggling / length-filter-bypass surface.  Instead, reject up front
@@ -929,15 +929,13 @@ lws_qpack_decode_header_block(struct lws_qpack_stream_state *state,
 						size_t *pos = state->is_name ? &state->name_pos : &state->val_pos;
 						char *dst = state->is_name ? state->name_buf : state->val_buf;
 						/*
-						 * Q-1: fail rather than silently drop,
-						 * so a Huffman string that decodes
-						 * longer than the buffer cannot be
-						 * emitted truncated
+						 * Its length is only known now:
+						 * too big to keep, like one that
+						 * said so before
 						 */
 						if (*pos >= capm1) {
-							lwsl_notice("QPACK %s overflow at decode\n",
-								    state->is_name ? "name" : "value");
-							return 1;
+							state->skip = 1;
+							break;
 						}
 						dst[(*pos)++] = dec;
 						state->huff_pos = 0;

@@ -92,6 +92,13 @@ enum lws_qpack_dec_state {
 	LQP_DEC_EMIT
 };
 
+/*
+ * The longest value of a field a decoder keeps, and its NUL.  It's more than the
+ * ah has room for by default, so that .max_http_header_data is what limits a
+ * request, on h3 as on h1 and h2.
+ */
+#define LWS_QPACK_VAL_BUF_LEN 16384
+
 struct lws_qpack_stream_state {
 	enum lws_qpack_dec_state state;
 	enum lws_qpack_dec_state next_state;
@@ -127,7 +134,7 @@ struct lws_qpack_stream_state {
 	size_t used;
 	char name_buf[128];
 	size_t name_pos;
-	char val_buf[4096];
+	char val_buf[LWS_QPACK_VAL_BUF_LEN];
 	size_t val_pos;
 	uint8_t skip; /* this field's name or value is too big to keep */
 };

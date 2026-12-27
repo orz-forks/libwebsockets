@@ -313,7 +313,8 @@ static int test_qpack_varint_limits(void)
  * A field line in a header block whose value is too big for the decoder to
  * keep is consumed and reported as LWS_QPACK_FIELD_TOO_LARGE, once, and the
  * field after it still decodes: it's for the caller to refuse the request,
- * not for the decoder to fail the connection.
+ * not for the decoder to fail the connection.  With Huffman coding, only the
+ * decoded length says so.
  */
 
 struct too_large_seen {
@@ -341,33 +342,53 @@ test_too_large_cb(void *user, int name_idx, const char *name, size_t name_len,
 
 static int test_qpack_field_too_large(void)
 {
-	static uint8_t blk[5100];
-	struct lws_qpack_stream_state state;
+	/* eight 'a's, with Huffman coding 5 bits each */
+	static const uint8_t huff_as[] = { 0x18, 0xc6, 0x31, 0x8c, 0x63 };
+	static const struct {
+		size_t	len;		/* on the wire */
+		int	huff;
+		int	too_large;
+	} tests[] = {
+		{ LWS_QPACK_VAL_BUF_LEN - 1,		0, 0 },
+		{ LWS_QPACK_VAL_BUF_LEN,		0, 1 },
+		{ (LWS_QPACK_VAL_BUF_LEN / 8 - 1) * 5,	1, 0 },
+		{ (LWS_QPACK_VAL_BUF_LEN / 8) * 5,	1, 1 },
+	};
+	static uint8_t blk[LWS_QPACK_VAL_BUF_LEN + 100];
+	static struct lws_qpack_stream_state state;
 	struct too_large_seen seen;
-	uint8_t *p = blk;
+	size_t n, m, left;
+	int fails = 0;
+	uint8_t *p;
 
-	*p++ = 0x00;	/* header block prefix: RIC=0 */
-	*p++ = 0x00;	/* Base=0 */
-	*p++ = 0x55;	/* 01|0|1|0101: literal, static name ref 5, cookie */
-	*p++ = 0x7f;	/* 0|1111111: value length 127 + ... */
-	*p++ = 0x89;	/* ... 4873 = 0x09 | 0x26 << 7: 5000 in all */
-	*p++ = 0x26;
-	memset(p, 'c', 5000);
-	p += 5000;
-	*p++ = 0xc1;	/* 11|000001: indexed, static 1, :path / */
+	for (n = 0; n < LWS_ARRAY_SIZE(tests); n++) {
+		p = blk;
+		*p++ = 0x00;	/* header block prefix: RIC=0 */
+		*p++ = 0x00;	/* Base=0 */
+		*p++ = 0x55;	/* 01|0|1|0101: literal, static name ref 5, cookie */
+		*p++ = (uint8_t)(0x7f | (tests[n].huff << 7)); /* length 127 + */
+		for (left = tests[n].len - 127; left > 127; left >>= 7)
+			*p++ = (uint8_t)(left | 0x80);
+		*p++ = (uint8_t)left;
+		for (m = 0; m < tests[n].len; m++)
+			*p++ = tests[n].huff ? huff_as[m % 5] : 'c';
+		*p++ = 0xc1;	/* 11|000001: indexed, static 1, :path / */
 
-	memset(&state, 0, sizeof(state));
-	memset(&seen, 0, sizeof(seen));
-	if (lws_qpack_decode_header_block(&state, NULL, blk,
-					  lws_ptr_diff_size_t(p, blk),
-					  test_too_large_cb, &seen) ||
-	    seen.too_large != 1 || seen.path != 1 || seen.other) {
-		lwsl_err("%s: too large %d, path %d, other %d\n", __func__,
-			 seen.too_large, seen.path, seen.other);
-		return 1;
+		memset(&state, 0, sizeof(state));
+		memset(&seen, 0, sizeof(seen));
+		if (lws_qpack_decode_header_block(&state, NULL, blk,
+						  lws_ptr_diff_size_t(p, blk),
+						  test_too_large_cb, &seen) ||
+		    seen.too_large != tests[n].too_large || seen.path != 1 ||
+		    seen.other != !tests[n].too_large) {
+			lwsl_err("%s: %d: too large %d, path %d, other %d\n",
+				 __func__, (int)n, seen.too_large, seen.path,
+				 seen.other);
+			fails++;
+		}
 	}
 
-	return 0;
+	return fails;
 }
 
 /*

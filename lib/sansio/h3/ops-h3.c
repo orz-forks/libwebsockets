@@ -3123,10 +3123,16 @@ lws_h3_rx_stream_data(struct lws *wsi, const uint8_t *buf, size_t len)
 								 !wsi->h3.seen_pseudo_scheme &&
 								 !wsi->h3.seen_pseudo_path;
 
-						/* Any other request must have :method, :scheme, :path, and :authority */
-						if (!wsi->h3.seen_pseudo_method ||
+						/*
+						 * Any other request must have :method, :scheme,
+						 * :path, and :authority.  One that is too big
+						 * to keep, eg, a long :path, was not seen, but
+						 * it's not absent: the request gets its 431
+						 */
+						if (!wsi->h3.hdrs_oversized &&
+						    (!wsi->h3.seen_pseudo_method ||
 						    (!is_connect && (!wsi->h3.seen_pseudo_scheme || !wsi->h3.seen_pseudo_path)) ||
-						    !wsi->h3.seen_pseudo_authority) {
+						    !wsi->h3.seen_pseudo_authority)) {
 							lwsl_wsi_notice(wsi, "H3 MESSAGE_ERROR: Missing mandatory pseudo-headers!");
 							lws_quic_enter_closing_state(nwsi, LWS_H3_MESSAGE_ERROR, 0, 1);
 							return 1;

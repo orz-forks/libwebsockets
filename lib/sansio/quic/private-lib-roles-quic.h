@@ -693,6 +693,14 @@ struct lws_quic_netconn {
 	 */
 	lws_sorted_usec_list_t	idle_sul;
 	lws_usec_t		idle_restart_us;
+#if defined(LWS_WITH_CLIENT) && defined(LWS_ROLE_H3)
+	/*
+	 * Client: when the last packet from the server was processed, and the
+	 * timer that looks at it, in the same way, see lws_quic_quiet_cb()
+	 */
+	lws_sorted_usec_list_t	quiet_sul;
+	lws_usec_t		rx_last_us;
+#endif
 	/*
 	 * when a server's handshake must have completed by, so the deadline
 	 * goes with the connection if the ALPN migration comes first (0-RTT)

@@ -7382,6 +7382,88 @@ lws_quic_idle_cb(lws_sorted_usec_list_t *sul)
 	lws_close_free_wsi(nwsi, LWS_CLOSE_STATUS_NOSTATUS, "quic idle timeout");
 }
 
+#if defined(LWS_WITH_CLIENT) && defined(LWS_ROLE_H3)
+/*
+ * An h3 request can be quiet for longer than the idle timeout, an event stream
+ * above all, and both ends discard the connection under it without a word when
+ * that runs out.  RFC 9114 5.1 has the client keep it while a response is
+ * outstanding.  So ask the server for a sign of life well before then (RFC 9000
+ * 10.1.2), and before a NAT forgets the flow, which some do after 30s (RFC 4787
+ * 4.3 wants 2 minutes).  If the server is gone, it does not answer, and the
+ * connection still ends.
+ *
+ * What another protocol on quic wants of a quiet connection is its own
+ * business.
+ */
+#define LWS_QUIC_CLIENT_QUIET_MAX_US	(10 * LWS_US_PER_SEC)
+
+static lws_usec_t
+lws_quic_client_quiet_us(const struct lws_quic_netconn *qn)
+{
+	lws_usec_t us = lws_quic_idle_timeout_us(qn) / 3;
+
+	return us > LWS_QUIC_CLIENT_QUIET_MAX_US ?
+			LWS_QUIC_CLIENT_QUIET_MAX_US : us;
+}
+
+static int
+lws_quic_client_has_request(struct lws *nwsi)
+{
+	if (!nwsi->h3.h3n)
+		return 0;
+
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&nwsi->mux.child_list_owner)) {
+		struct lws *w = lws_container_of(d, struct lws, mux.sibling_list);
+
+		/*
+		 * Bit 1 of the id says one-way (RFC 9000 2.1): h3's control
+		 * and qpack streams, which live as long as the connection.
+		 * Taken for requests, they would keep it for ever
+		 */
+		if (w->quic.qs && !(w->quic.qs->stream_id & 2))
+			return 1;
+	} lws_end_foreach_dll(d);
+
+	return 0;
+}
+
+static void
+lws_quic_quiet_cb(lws_sorted_usec_list_t *sul)
+{
+	struct lws_quic_netconn *qn = lws_container_of(sul,
+					struct lws_quic_netconn, quiet_sul);
+	lws_usec_t quiet, now, due;
+
+	if (!qn->nwsi || qn->is_closing)
+		return;
+
+	lws_quic_sul_assert_thread(qn);
+
+	quiet = lws_quic_client_quiet_us(qn);
+	now = lws_wsi_now(qn->nwsi);
+	due = qn->rx_last_us + quiet;
+
+	if (now >= due) {
+		if (lws_quic_client_has_request(qn->nwsi)) {
+			struct lws_quic_tx_frame *ping =
+					lws_zalloc(sizeof(*ping), "quiet ping");
+
+			if (ping) {
+				ping->type = LWS_QUIC_FT_PING;
+				lws_quic_dbg_1rtt_account(qn, ping, "quiet-ping");
+				lws_dll2_add_tail(&ping->list,
+					&qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+				lws_callback_on_writable(qn->nwsi);
+			}
+		}
+		due = now + quiet;
+	}
+
+	lws_quic_sul_schedule(qn, &qn->quiet_sul, lws_quic_quiet_cb, due - now);
+}
+#endif
+
 void
 lws_quic_idle_start(struct lws_quic_netconn *qn)
 {
@@ -7392,6 +7474,13 @@ lws_quic_idle_start(struct lws_quic_netconn *qn)
 	qn->idle_tx_since_rx = 0;
 	lws_quic_sul_schedule(qn, &qn->idle_sul, lws_quic_idle_cb,
 			      lws_quic_idle_timeout_us(qn));
+#if defined(LWS_WITH_CLIENT) && defined(LWS_ROLE_H3)
+	if (!qn->is_server) {
+		qn->rx_last_us = qn->idle_restart_us;
+		lws_quic_sul_schedule(qn, &qn->quiet_sul, lws_quic_quiet_cb,
+				      lws_quic_client_quiet_us(qn));
+	}
+#endif
 }
 
 void
@@ -7409,6 +7498,10 @@ lws_quic_idle_restart(struct lws_quic_netconn *qn, int tx)
 		qn->idle_tx_since_rx = 0;
 
 	qn->idle_restart_us = lws_wsi_now(qn->nwsi);
+#if defined(LWS_WITH_CLIENT) && defined(LWS_ROLE_H3)
+	if (!tx)
+		qn->rx_last_us = qn->idle_restart_us;
+#endif
 }
 
 /*
@@ -7462,6 +7555,9 @@ lws_quic_netconn_destroy(struct lws_quic_netconn **pqn)
 
 	lws_dll2_remove(&qn->pt_list);
 	lws_sul_cancel(&qn->idle_sul);
+#if defined(LWS_WITH_CLIENT) && defined(LWS_ROLE_H3)
+	lws_sul_cancel(&qn->quiet_sul);
+#endif
 #if defined(LWS_WITH_PEER_LIMITS)
 	if (qn->peer && qn->nwsi)
 		lws_peer_track_wsi_close(qn->nwsi->a.context, qn->peer);
@@ -7591,6 +7687,9 @@ rops_close_kill_connection_quic(struct lws *wsi, enum lws_close_status reason)
 		lws_sul_cancel(&qn->path_probe_sul);
 		lws_sul_cancel(&qn->pto_sul);
 		lws_sul_cancel(&qn->idle_sul);
+#if defined(LWS_WITH_CLIENT) && defined(LWS_ROLE_H3)
+		lws_sul_cancel(&qn->quiet_sul);
+#endif
 		lws_sul_cancel(&qn->pacer_sul);
 		lws_sul_cancel(&qn->ack_delay_sul);
 #if defined(LWS_WITH_SYS_FAULT_INJECTION)

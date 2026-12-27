@@ -545,6 +545,10 @@ struct lws_context_per_thread {
 	 * reads and the tx pulls keep serv_buf.
 	 */
 	unsigned char *compose_buf;
+	/* while a client request with a long path is composed, the buffer for
+	 * that, see lws_client_long_head_alloc() */
+	uint8_t *long_head;
+	size_t long_head_size;
 #if defined(LWS_WITH_SERVBUF_CHECK)
 	/*
 	 * Who holds which range of serv_buf and compose_buf (one region over
@@ -2180,6 +2184,22 @@ lws_hdr_simple_create(struct lws *wsi, enum lws_token_indexes h, const char *s);
 #if defined(LWS_WITH_CLIENT)
 int LWS_WARN_UNUSED_RESULT
 lws_client_stash_to_headers(struct lws *wsi);
+/*
+ * A client request's path may be of any length.  One longer than this is only
+ * kept in the stash, since the header table has to have room for the response,
+ * and the request's head is composed in pt->long_head instead of compose_buf.
+ */
+#define LWS_CLIENT_LONG_PATH 1024
+/* the length of the wsi's request path if it is a long one, else 0 */
+size_t
+lws_client_long_path(struct lws *wsi);
+/*
+ * Allocates pt->long_head if the wsi's request path is a long one: *buf is set
+ * to it, and *size, what the composer uses of compose_buf, grows by the path.
+ * Free it with lws_free_set_NULL() once the head is sent.
+ */
+int LWS_WARN_UNUSED_RESULT
+lws_client_long_head_alloc(struct lws *wsi, uint8_t **buf, size_t *size);
 #endif
 
 int LWS_WARN_UNUSED_RESULT
@@ -2362,12 +2382,12 @@ __lws_wsi_create_with_role(struct lws_context *context, int tsi,
  * Sanity-check the (in, len) pair a request-head composer handed to
  * LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER.
  *
- * The h1, h2 and h3 composers all build the request head inside pt->compose_buf
- * and pass the callback a pointer into it plus the room remaining after it.
+ * The h1, h2 and h3 composers all build the request head inside pt->compose_buf,
+ * or pt->long_head if there is one, and pass the callback a pointer into it plus the room remaining after it.
  * Consumers derive end = *p + len from that and write up to end, so a
  * composer that miscomputes len (C-443 had one that underflowed to ~4GB)
  * silently turns every one of them into an out-of-bounds write.  Consumers
- * inside the library check the pair against the pt compose_buf it must lie
+ * inside the library check the pair against the buffer it must lie
  * inside, so a composer bug cannot arm them again.
  *
  * Returns nonzero if the pair is not credible, in which case the consumer

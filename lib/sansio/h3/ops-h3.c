@@ -146,10 +146,9 @@ lws_h3_client_handshake_send(struct lws *wsi, uint8_t *start, uint8_t *p,
 }
 
 static int
-lws_h3_client_handshake_composed(struct lws *wsi)
+lws_h3_client_handshake_composed(struct lws *wsi, uint8_t *buf, size_t size)
 {
-	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
-	uint8_t *buf, *start, *p, *end;
+	uint8_t *start, *p, *end;
 	char *meth = lws_hdr_simple_ptr(wsi, _WSI_TOKEN_CLIENT_METHOD),
 	     *uri = lws_hdr_simple_ptr(wsi, _WSI_TOKEN_CLIENT_URI), v6[64];
 	const char *path = "/", *simp;
@@ -158,8 +157,8 @@ lws_h3_client_handshake_composed(struct lws *wsi)
 
 	lwsl_wsi_debug(wsi, "%s", __func__);
 
-	p = start = buf = pt->compose_buf + LWS_PRE;
-	end = start + (wsi->a.context->pt_serv_buf_size / 2) - LWS_PRE - 1;
+	p = start = buf + LWS_PRE;
+	end = buf + size - 1;
 
 	if (wsi->do_ws)
 		meth = "CONNECT";
@@ -362,12 +361,9 @@ lws_h3_client_handshake_composed(struct lws *wsi)
 
 /* the request's held field section may go once the peer has more inserts */
 static int
-lws_h3_client_handshake_held(struct lws *wsi)
+lws_h3_client_handshake_held(struct lws *wsi, uint8_t *buf, size_t size)
 {
-	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
-	uint8_t *start = pt->compose_buf + LWS_PRE, *held,
-		*end = start + (wsi->a.context->pt_serv_buf_size / 2) -
-				LWS_PRE - 1;
+	uint8_t *start = buf + LWS_PRE, *held, *end = buf + size - 1;
 	size_t len = lws_buflist_next_segment_len(&wsi->h3.qpack_held_hdrs,
 						  &held);
 	int n = lws_h3_qpack_enc_section(wsi, wsi->h3.qpack_held_ric);
@@ -394,13 +390,22 @@ static int
 lws_h3_client_handshake(struct lws *wsi)
 {
 	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
-	int sb = lws_servbuf_claim(pt, pt->compose_buf + LWS_PRE,
-				   wsi->a.context->pt_serv_buf_size - LWS_PRE,
-				   "lws_h3_client_handshake");
-	int r = wsi->h3.qpack_held_hdrs ? lws_h3_client_handshake_held(wsi) :
-					   lws_h3_client_handshake_composed(wsi);
+	size_t size = wsi->a.context->pt_serv_buf_size / 2;
+	int r, sb = LWS_REGION_NOT_TRACKED;
+	uint8_t *buf = pt->compose_buf;
+
+	if (lws_client_long_head_alloc(wsi, &buf, &size))
+		return -1;
+	if (!pt->long_head)
+		sb = lws_servbuf_claim(pt, buf + LWS_PRE, size - LWS_PRE,
+				       "lws_h3_client_handshake");
+
+	r = wsi->h3.qpack_held_hdrs ?
+			lws_h3_client_handshake_held(wsi, buf, size) :
+			lws_h3_client_handshake_composed(wsi, buf, size);
 
 	lws_servbuf_release(pt, sb);
+	lws_free_set_NULL(pt->long_head);
 
 	return r;
 }

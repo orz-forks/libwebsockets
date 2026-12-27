@@ -1693,6 +1693,32 @@ static const uint8_t hnames[] = {
 	_WSI_TOKEN_CLIENT_ALPN
 };
 
+size_t
+lws_client_long_path(struct lws *wsi)
+{
+	const char *path = lws_wsi_client_stash_item(wsi, CIS_PATH,
+						     _WSI_TOKEN_CLIENT_URI);
+	size_t len = path ? strlen(path) : 0;
+
+	return len > LWS_CLIENT_LONG_PATH ? len : 0;
+}
+
+int
+lws_client_long_head_alloc(struct lws *wsi, uint8_t **buf, size_t *size)
+{
+	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
+	size_t len = lws_client_long_path(wsi);
+
+	if (!len)
+		return 0;
+
+	*size += len;
+	*buf = pt->long_head = lws_malloc(*size, __func__);
+	pt->long_head_size = *size;
+
+	return !*buf;
+}
+
 /*
  * A client's request, stashed when it was asked for, goes into its header
  * table now that it has one, before its transport starts.  A connection that
@@ -1715,6 +1741,7 @@ lws_client_stash_to_headers(struct lws *wsi)
 
 	for (n = 0; n < (int)LWS_ARRAY_SIZE(hnames); n++)
 		if (hnames[n] && stash->cis[n] &&
+		    !(n == CIS_PATH && lws_client_long_path(wsi)) &&
 		    lws_hdr_simple_create(wsi, hnames[n], stash->cis[n])) {
 			lws_free_set_NULL(wsi->stash);
 

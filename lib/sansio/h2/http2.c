@@ -4330,10 +4330,9 @@ fail:
 
 #if defined(LWS_WITH_CLIENT)
 static int
-lws_h2_client_handshake_composed(struct lws *wsi)
+lws_h2_client_handshake_composed(struct lws *wsi, uint8_t *buf, size_t size)
 {
-	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
-	uint8_t *buf, *start, *p, *p1, *end;
+	uint8_t *start, *p, *p1, *end;
 	char *meth = lws_hdr_simple_ptr(wsi, _WSI_TOKEN_CLIENT_METHOD),
 	     *uri = lws_hdr_simple_ptr(wsi, _WSI_TOKEN_CLIENT_URI), v6[64];
 	struct lws *nwsi = lws_get_network_wsi(wsi);
@@ -4381,8 +4380,8 @@ lws_h2_client_handshake_composed(struct lws *wsi)
 	lwsl_info("%s: CLIENT_WAITING_TO_SEND_HEADERS: pollout (sid %llu)\n",
 			__func__, (unsigned long long)wsi->mux.my_sid);
 
-	p = start = buf = pt->compose_buf + LWS_PRE;
-	end = start + (wsi->a.context->pt_serv_buf_size / 2) - LWS_PRE - 1;
+	p = start = buf + LWS_PRE;
+	end = buf + size - 1;
 
 	/* Reset the per-HEADERS duplicate-pseudoheader tracker (hpack.c) */
 	wsi->h2.h2_pseudo_seen = 0;
@@ -4616,13 +4615,29 @@ lws_h2_client_handshake_composed(struct lws *wsi)
 
 	// lwsl_hexdump_notice(start, p - start);
 
-	n = lws_write(wsi, start, lws_ptr_diff_size_t(p, start), (enum lws_write_protocol)m);
+	/*
+	 * What does not fit in a frame follows in CONTINUATIONs.  The frame
+	 * header of each goes over the end of what has just been written.
+	 */
 
-	if (n != lws_ptr_diff(p, start)) {
-		lwsl_err("_write returned %d from %ld\n", n,
-			 (long)(p - start));
-		return -1;
-	}
+	do {
+		size_t len = lws_ptr_diff_size_t(p, start),
+		       max = nwsi->h2.h2n->peer_set.s[H2SET_MAX_FRAME_SIZE];
+
+		if (len > max) {
+			len = max;
+			m |= LWS_WRITE_NO_FIN;
+		}
+
+		n = lws_write(wsi, start, len, (enum lws_write_protocol)m);
+		if (n != (int)len) {
+			lwsl_err("_write returned %d from %ld\n", n, (long)len);
+			return -1;
+		}
+
+		start += len;
+		m = LWS_WRITE_HTTP_HEADERS_CONTINUATION;
+	} while (start < p);
 
 	/*
 	 * Normally let's charge up the peer tx credit a bit.  But if
@@ -4708,12 +4723,20 @@ int
 lws_h2_client_handshake(struct lws *wsi)
 {
 	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
-	int sb = lws_servbuf_claim(pt, pt->compose_buf + LWS_PRE,
-				   (wsi->a.context->pt_serv_buf_size / 2) - LWS_PRE,
-				   "lws_h2_client_handshake");
-	int r = lws_h2_client_handshake_composed(wsi);
+	size_t size = wsi->a.context->pt_serv_buf_size / 2;
+	int r, sb = LWS_REGION_NOT_TRACKED;
+	uint8_t *buf = pt->compose_buf;
+
+	if (lws_client_long_head_alloc(wsi, &buf, &size))
+		return -1;
+	if (!pt->long_head)
+		sb = lws_servbuf_claim(pt, buf + LWS_PRE, size - LWS_PRE,
+				       "lws_h2_client_handshake");
+
+	r = lws_h2_client_handshake_composed(wsi, buf, size);
 
 	lws_servbuf_release(pt, sb);
+	lws_free_set_NULL(pt->long_head);
 
 	return r;
 }

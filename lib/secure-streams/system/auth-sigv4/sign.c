@@ -233,7 +233,8 @@ build_sign_string(struct lws *wsi, char *buf, size_t bufsz,
 	if (hash_update_str(&hash_ctx, h->policy->u.http.method) ||
 			hash_update_str(&hash_ctx, "\n"))
 		return -1;
-	if (hash_update_str(&hash_ctx, lws_hdr_simple_ptr(wsi, _WSI_TOKEN_CLIENT_URI)) ||
+	if (hash_update_str(&hash_ctx, lws_wsi_client_stash_item(wsi, CIS_PATH,
+						_WSI_TOKEN_CLIENT_URI)) ||
 			hash_update_str(&hash_ctx, "\n"))
 		return -1;
 

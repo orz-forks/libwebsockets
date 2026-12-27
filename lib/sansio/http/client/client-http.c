@@ -748,15 +748,20 @@ lws_h1_client_issue_handshake(struct lws *wsi)
 {
 	struct lws_context *context = wsi->a.context;
 	struct lws_context_per_thread *pt = &context->pt[(int)wsi->tsi];
-	char *p = (char *)pt->compose_buf, *end = p + context->pt_serv_buf_size;
-	char *sb = p;
-	int n, sbc;
+	size_t size = context->pt_serv_buf_size;
+	int n, sbc = LWS_REGION_NOT_TRACKED;
+	uint8_t *sb = pt->compose_buf;
+	char *p;
 
-	sbc = lws_servbuf_claim(pt, sb, context->pt_serv_buf_size,
-				"h1 client handshake");
-	p = lws_generate_client_handshake(wsi, p, lws_ptr_diff_size_t(end, p));
+	if (lws_client_long_head_alloc(wsi, &sb, &size))
+		return -1;
+	if (!pt->long_head)
+		sbc = lws_servbuf_claim(pt, sb, size, "h1 client handshake");
+
+	p = lws_generate_client_handshake(wsi, (char *)sb, size);
 	if (p == NULL) {
 		lws_servbuf_release(pt, sbc);
+		lws_free_set_NULL(pt->long_head);
 		lwsl_err("Failed to generate handshake for client\n");
 
 		return -1;
@@ -768,9 +773,9 @@ lws_h1_client_issue_handshake(struct lws *wsi)
 		      (unsigned long)wsi->wsistate);
 
 	/* IO keeps what a short write leaves, and sends it first */
-	n = lws_io_tx_push(wsi, (unsigned char *)sb,
-			   lws_ptr_diff_size_t(p, sb));
+	n = lws_io_tx_push(wsi, sb, lws_ptr_diff_size_t(p, sb));
 	lws_servbuf_release(pt, sbc);
+	lws_free_set_NULL(pt->long_head);
 	if (n < 0) {
 		lwsl_debug("ERROR writing to client socket\n");
 
@@ -1970,6 +1975,8 @@ lws_client_interpret_server_handshake(struct lws *wsi)
 				for (m = 0; m < (int)LWS_ARRAY_SIZE(hnames_cis); m++)
 					if (hnames_cis[m] &&
 					    wsi->stash->cis[m] &&
+					    !(m == CIS_PATH &&
+					      lws_client_long_path(wsi)) &&
 					    lws_hdr_simple_create(wsi, hnames_cis[m], wsi->stash->cis[m]))
 						goto bail3_l;
 

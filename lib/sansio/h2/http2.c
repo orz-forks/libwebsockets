@@ -828,6 +828,44 @@ lws_h2_rst_stream(struct lws *wsi, uint32_t err, const char *reason)
 	return 0;
 }
 
+#if defined(LWS_WITH_CLIENT)
+/*
+ * The server ended its answer: complete the transaction, and our stream is done
+ * with.  If the request ended as well, it is closed both ways and there is
+ * nothing to say.  Servers don't take an RST_STREAM for it as harmless: against
+ * rapid reset (CVE-2023-44487), nghttp2 ends a connection that sent 1000 of them
+ * in short order, with every request on it, whatever state their streams were in.
+ *
+ * If the request did not end, the reset is what tells the server that the rest
+ * of it isn't coming, and the stream closes once that went (lws_h2_pps_done()).
+ * send_END_STREAM alone doesn't say whether it did: it is also set for an
+ * END_STREAM that is parked for want of window, and goes with the stream now,
+ * and by lws_h2_client_stream_long_poll_rxonly(), which may come before the end
+ * of the body.
+ */
+static int
+lws_h2_client_stream_done(struct lws *wsi)
+{
+	int ended = wsi->h2.send_END_STREAM && !wsi->buflist_out &&
+		    !wsi->client_http_body_pending;
+
+	if (ended)
+		lws_h2_state(wsi, LWS_H2_STATE_CLOSED);
+	else
+		if (lws_h2_rst_stream(wsi, H2_ERR_NO_ERROR, "client done"))
+			return 1;
+
+	if (lws_http_transaction_completed_client(wsi))
+		lwsl_debug("tx completed returned close\n");
+
+	if (ended)
+		lws_close_free_wsi(wsi, LWS_CLOSE_STATUS_NOSTATUS,
+				   "h2 client stream done");
+
+	return 0;
+}
+#endif
+
 int
 lws_h2_settings(struct lws *wsi, struct http2_settings *settings,
 		unsigned char *buf, int len)
@@ -2856,13 +2894,8 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 
 #if defined(LWS_WITH_CLIENT)
 			if (h2n->swsi->client_mux_substream) {
-				if (lws_h2_rst_stream(h2n->swsi, H2_ERR_NO_ERROR,
-						  "client done"))
+				if (lws_h2_client_stream_done(h2n->swsi))
 					return 1;
-
-				if (lws_http_transaction_completed_client(
-								h2n->swsi))
-					lwsl_debug("tx completed returned close\n");
 			}
 #endif
 			break;
@@ -3007,12 +3040,8 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 		     (h2n->swsi->h2.h2_state == LWS_H2_STATE_HALF_CLOSED_REMOTE &&
 		      h2n->swsi->h2.END_STREAM))) {
 
-			if (lws_h2_rst_stream(h2n->swsi, H2_ERR_NO_ERROR,
-				"client done"))
+			if (lws_h2_client_stream_done(h2n->swsi))
 				return 1;
-
-			if (lws_http_transaction_completed_client(h2n->swsi))
-				lwsl_debug("tx completed returned close\n");
 			break;
 		}
 
@@ -3262,14 +3291,8 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 
 			//if (h2n->swsi->h2.h2_state == LWS_H2_STATE_HALF_CLOSED_LOCAL)
 			{
-				lws_h2_state(h2n->swsi, LWS_H2_STATE_CLOSED);
-
-				if (lws_h2_rst_stream(h2n->swsi, H2_ERR_NO_ERROR,
-						  "client done"))
+				if (lws_h2_client_stream_done(h2n->swsi))
 					return 1;
-
-				if (lws_http_transaction_completed_client(h2n->swsi))
-					lwsl_debug("tx completed returned close\n");
 			}
 		}
 #endif

@@ -19,6 +19,10 @@
  * Every request, in every case, must say :scheme "http": the fixture is h2
  * in the clear, where lws once claimed "https" whatever the connection.
  *
+ * Nor may it see an RST_STREAM for a request answered 200: both sides ended
+ * its stream, so there is nothing to reset, and servers that defend against
+ * rapid reset end a connection that sends too many of them.
+ *
  * Each case starts one request with LCCSCF_H2_PRIOR_KNOWLEDGE:
  *
  *  - a GET, and a HEAD, answered 307 to another path: the redirected request
@@ -78,6 +82,7 @@
 /* h2 frame types and flags the fixture deals in */
 #define H2_DATA			0
 #define H2_HEADERS		1
+#define H2_RST_STREAM		3
 #define H2_SETTINGS		4
 #define H2_PING			6
 #define H2_GOAWAY		7
@@ -177,6 +182,7 @@ static struct {
 	int		closed;		/* fixture connections closed */
 	int		bad;		/* a request the fixture couldn't read,
 					 * or refused */
+	int		resets;		/* RST_STREAMs from the client */
 	int		goaway;		/* GOAWAYs from the client */
 	uint32_t	goaway_err;	/* ... the last one's error code */
 	uint8_t		ping_acked;	/* the client ACKed the fixture's PING */
@@ -623,6 +629,10 @@ fx_frame(struct fx_pss *p, uint8_t type, uint8_t flags, uint32_t sid,
 		fx_request(p, flags, sid, pl, len);
 		break;
 
+	case H2_RST_STREAM:
+		srv.resets++;
+		break;
+
 	case H2_GOAWAY:
 		srv.goaway++;
 		if (len >= 8)
@@ -814,6 +824,13 @@ case_evaluate(void)
 				 c->want_method, c->want_path);
 			fail = 1;
 		}
+	}
+
+	/* in the PING case, it had until the PING's answer to come */
+	if (c->want_status == 200 && srv.resets) {
+		lwsl_err("%s: client reset %d streams both sides had ended\n",
+			 __func__, srv.resets);
+		fail = 1;
 	}
 
 	if (c->want_goaway < 0 && srv.goaway) {

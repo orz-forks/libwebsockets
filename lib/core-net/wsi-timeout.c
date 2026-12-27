@@ -198,6 +198,10 @@ lws_sul_wsitimeout_cb(lws_sorted_usec_list_t *sul)
 	 * the lwsi_state() read this replaced did not: a connection already
 	 * closing is not told it failed to connect on top of that
 	 */
+	if (lwsi_transport(wsi) == LTS_WAITING_CONNECT &&
+	    lwsi_close(wsi) == LCS_NONE)
+		lws_inform_client_conn_fail(wsi,
+			(void *)"Timed out connecting", 20);
 	if (lwsi_transport(wsi) == LTS_WAITING_SSL &&
 	    lwsi_close(wsi) == LCS_NONE)
 		lws_inform_client_conn_fail(wsi,

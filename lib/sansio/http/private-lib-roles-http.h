@@ -225,7 +225,6 @@ struct allocated_headers {
 	uint8_t in_use;
 	uint8_t nfrag;
 	uint8_t rx_snap_nfrag;
-	uint8_t rx_interims; /* 1xx seen since the snapshot */
 	uint8_t leading_empty_lines; /* h1 server: skipped before the request
 				      * line */
 	char /*enum uri_path_states */ ups;
@@ -316,9 +315,6 @@ lws_http_field_name_char_valid(unsigned char c, int first)
 
 int
 lws_http_token_is_field_name(int n);
-
-/* how many 1xx interim responses a client swallows before giving up */
-#define LWS_HTTP_INTERIM_RESPONSE_LIMIT 8
 
 struct lws_pt_role_http {
 	lws_dll2_owner_t ah_owner; /* allocated but not necessarily in use */

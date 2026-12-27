@@ -401,7 +401,7 @@ lwsi_state_of_word(lws_wsi_state_t w)
  * in HEADERS, since the parse loop moves it on before returning.  A client
  * has not seen its response headers during transport setup, the carrier
  * handshake, and while issuing its request and body and waiting for the
- * reply; an interim 1xx puts it back to waiting.  This is what the
+ * reply; an interim 1xx leaves it waiting.  This is what the
  * hdr_parsing_completed bool used to say, read from the machines instead,
  * so that every reset and redirect disposes of it with them.
  */
@@ -457,7 +457,6 @@ enum lws_wsi_event {
 	LWS_WSIEV_REQ_HDRS_SENT,	/* request headers out, nothing follows */
 	LWS_WSIEV_REQ_HDRS_SENT_BODY,	/* request headers out, body to follow */
 	LWS_WSIEV_REQ_BODY_SENT,	/* the request body all went out */
-	LWS_WSIEV_RESP_INTERIM,		/* a 1xx, the real response is pending */
 	LWS_WSIEV_CONN_REUSED,		/* an idle connection gets a new stream */
 	LWS_WSIEV_LAST_STREAM_CLOSED,	/* a mux connection's last stream closed,
 					 * nothing queued: keep it warm */

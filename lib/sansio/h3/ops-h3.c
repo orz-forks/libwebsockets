@@ -758,6 +758,9 @@ rops_perform_user_POLLOUT_h3(struct lws *wsi)
 			/* held: a qpack ack makes it writable again */
 			return 0;
 
+		/* what the ah gets from here is the response's */
+		lws_header_table_rx_snapshot(wsi);
+
 		/*
 		 * If the request carries a body, the client-body mechanism
 		 * (LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER having called

@@ -1562,25 +1562,53 @@ lws_http_is_redirected_to_get(struct lws *wsi)
 
 /*
  * Is the response head in the ah a 1xx interim (not 101 Switching Protocols,
- * which is the final response to an Upgrade)?  Only h1 has them: an h2 / h3
- * stream gets :status in its own HEADERS.
+ * which is the final response to an Upgrade)?
  */
 static int
 lws_http_client_response_is_interim(struct lws *wsi)
 {
+	enum lws_token_indexes tok = WSI_TOKEN_HTTP;
 	const char *st;
 	int n;
 
+#if defined(LWS_ROLE_H2) || defined(LWS_ROLE_H3)
 	if (wsi->client_mux_substream)
-		return 0;
+		tok = WSI_TOKEN_HTTP_COLON_STATUS;
+#endif
 
-	st = lws_hdr_simple_ptr(wsi, WSI_TOKEN_HTTP);
+	st = lws_hdr_simple_ptr(wsi, tok);
 	if (!st)
 		return 0;
 
 	n = atoi(st);
 
 	return n >= 100 && n < 200 && n != 101;
+}
+
+/*
+ * A 1xx interim response (100 Continue, 103 Early Hints...).  RFC 9110 15.2: a
+ * client MUST be able to parse one or more of these before the final response,
+ * whether or not it asked for one with Expect.
+ *
+ * It carries nothing for the user: rewind the header table to where the
+ * response section began, so our own request tokens survive, and go on waiting
+ * for the real one, or sending the request body, as if it had not come.  It
+ * shows the connection is valid, but does not give the server longer to
+ * respond: there may be any number of them.
+ */
+static void
+lws_client_drop_interim_response(struct lws *wsi)
+{
+	lwsl_wsi_info(wsi, "interim response, awaiting the final one");
+
+	lws_header_table_rx_rewind(wsi);
+	/* the next header block starts with its own pseudo-headers */
+	wsi->seen_nonpseudoheader = 0;
+#if defined(LWS_ROLE_H2)
+	/* ... and is not trailers */
+	wsi->h2.END_HEADERS = 0;
+#endif
+	lws_validity_confirmed(wsi);
 }
 
 /*
@@ -1635,6 +1663,18 @@ lws_client_interpret_server_handshake(struct lws *wsi)
 
 	// lws_free_set_NULL(wsi->stash);
 
+	if (lws_http_client_response_is_interim(wsi)) {
+#if defined(LWS_ROLE_H2)
+		if (wsi->client_mux_substream && wsi->h2.END_STREAM) {
+			cce = "HS: response ended with an interim one";
+			goto bail3_l;
+		}
+#endif
+		lws_client_drop_interim_response(wsi);
+
+		return LWS_HPI_RET_HANDLED;
+	}
+
 #if defined(LWS_WITH_CONMON)
 	wsi->conmon.ciu_txn_resp = (lws_conmon_interval_us_t)
 					(lws_wsi_now(wsi) - wsi->conmon_datum);
@@ -1649,13 +1689,10 @@ lws_client_interpret_server_handshake(struct lws *wsi)
 		/*
 		 * Learn any h3 alternative the server advertises on this
 		 * authenticated response, so later connections to this origin
-		 * can race QUIC to the right endpoint... but not from a 1xx
-		 * interim, which is swallowed further down and would otherwise
-		 * buy the server a cache write per interim
+		 * can race QUIC to the right endpoint
 		 */
 
-		if (!lws_http_client_response_is_interim(wsi))
-			lws_client_alt_svc_learn(wsi);
+		lws_client_alt_svc_learn(wsi);
 
 #if defined(LWS_ROLE_WT)
 		if (wsi->a.protocol && !strcmp(wsi->a.protocol->name, "webtransport")) {
@@ -1698,7 +1735,6 @@ lws_client_interpret_server_handshake(struct lws *wsi)
 #if defined(LWS_WITH_CACHE_NSCOOKIEJAR) && defined(LWS_WITH_CLIENT)
 
 	if ((wsi->flags & LCCSCF_CACHE_COOKIES) &&
-	    !lws_http_client_response_is_interim(wsi) &&
 	    lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_SET_COOKIE))
 		lws_parse_set_cookie(wsi);
 
@@ -1835,42 +1871,10 @@ lws_client_interpret_server_handshake(struct lws *wsi)
 	if (ah)
 		ah->http_response = (unsigned int)n;
 
-	if (n >= 100 && n < 200 && n != 101 && !wsi->client_mux_substream) {
-		/*
-		 * A 1xx interim response (100 Continue, 103 Early Hints...).
-		 * RFC 9110 15.2: a client MUST be able to parse one or more of
-		 * these before the final response, whether or not it asked for
-		 * one with Expect.  101 Switching Protocols is not one of them:
-		 * it is the final response to our Upgrade (ws, h2c), handled
-		 * below.  An interim carries nothing for the user: rewind the
-		 * header table to where the response section began, so our own
-		 * request tokens survive, and go back to waiting for the real
-		 * one.  It is the server talking to us, so the connection
-		 * validity and the response timeout start again from here.
-		 *
-		 * But not for ever: each interim re-arms the response timeout,
-		 * so a server sending one every few seconds would hold this
-		 * wsi, its fd and its ah indefinitely for a few bytes each.
-		 */
-		if (!ah || ++ah->rx_interims > LWS_HTTP_INTERIM_RESPONSE_LIMIT) {
-			cce = "HS: too many interim responses";
-			goto bail3_l;
-		}
-
-		lwsl_wsi_info(wsi, "%d interim response, awaiting the final one",
-			      n);
-		lws_header_table_rx_rewind(wsi);
-		/*
-		 * back to waiting: from ESTABLISHED, where the response
-		 * headers took us above, or for a ws client, which takes only
-		 * the 101's, still waiting
-		 */
-		lws_wsi_event(wsi, LWS_WSIEV_RESP_INTERIM);
-		lws_validity_confirmed(wsi);
-		lws_set_timeout(wsi, PENDING_TIMEOUT_AWAITING_SERVER_RESPONSE,
-				(int)wsi->a.context->timeout_secs);
-
-		return LWS_HPI_RET_HANDLED;
+	if (n == 101 && !wsi->do_ws) {
+		/* what follows on the connection is no longer http */
+		cce = "HS: unexpected 101 Switching Protocols";
+		goto bail3_l;
 	}
 
 	if (!wsi->client_no_follow_redirect &&

@@ -603,7 +603,13 @@ lws_quic_rx_fin_h3(struct lws *nwsi, struct lws *wsi_child,
 						     0, 1);
 #endif
 		wsi_child->client_mux_substream = 1;
-		if (lws_http_transaction_completed_client(wsi_child))
+		if (lwsi_hdrs_pending(wsi_child)) {
+			/* nothing, or only interim responses, came before it */
+			lws_wsi_close_cause_set(wsi_child,
+						"stream ended with no response", 0);
+			lws_close_free_wsi(wsi_child, LWS_CLOSE_STATUS_NOSTATUS,
+					   "quic client stream fin");
+		} else if (lws_http_transaction_completed_client(wsi_child))
 			lwsl_info("Transaction completed and wsi closed\n");
 		else {
 			lwsl_wsi_info(wsi_child, "Transaction completed! "

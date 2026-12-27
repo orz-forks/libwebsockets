@@ -88,7 +88,6 @@ _lws_header_table_reset(struct allocated_headers *ah)
 	ah->nfrag = 0;
 	ah->rx_snap_pos = 0;
 	ah->rx_snap_nfrag = 0;
-	ah->rx_interims = 0;
 	ah->leading_empty_lines = 0;
 	ah->pos = 0;
 	ah->http_response = 0;
@@ -3409,7 +3408,6 @@ lws_header_table_rx_snapshot(struct lws *wsi)
 
 	ah->rx_snap_pos = ah->pos;
 	ah->rx_snap_nfrag = ah->nfrag;
-	ah->rx_interims = 0;
 #if defined(LWS_WITH_CUSTOM_HEADERS)
 	ah->rx_snap_unk_ll_head = ah->unk_ll_head;
 	ah->rx_snap_unk_ll_tail = ah->unk_ll_tail;

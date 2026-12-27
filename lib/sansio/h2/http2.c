@@ -4550,6 +4550,9 @@ lws_h2_client_handshake_composed(struct lws *wsi)
 
 	lws_h2_state(wsi, LWS_H2_STATE_OPEN);
 
+	/* what the ah gets from here is the response's */
+	lws_header_table_rx_snapshot(wsi);
+
 	if (wsi->mux.my_sid == 1) {
 		lws_start_foreach_dll(struct lws_dll2 *, d,
 				lws_dll2_get_head(&nwsi->mux.child_list_owner)) {

@@ -178,7 +178,8 @@ server's own unidirectional control streams.
   delivered.
 - `ISSUE_HTTP_BODY`: request headers sent, the user is supplying a body.
 - `WAITING_SERVER_REPLY`: a request is out, response headers pending.  A
-  1xx interim response rewinds to here.
+  1xx interim response is dropped without leaving this, or
+  `ISSUE_HTTP_BODY`.
 - `IDLING`: keep-alive, nothing in flight; the connection is kept warm for
   the `keep_warm_secs` of the request that last used it, and a new request
   to the same endpoint in that time is handed the connection (it re-enters
@@ -412,7 +413,7 @@ The events, with the states they lead to:
 |request headers sent, no body|||`WAITING_SERVER_REPLY`|`WAITING_SERVER_REPLY`|
 |request body sent|||`WAITING_SERVER_REPLY`|`WAITING_SERVER_REPLY`|
 |response headers complete|||`ESTABLISHED` (role may change to ws)|`ESTABLISHED` (or ws encapsulated)|
-|1xx interim response|||`WAITING_SERVER_REPLY`||
+|1xx interim response|||(no change)|(no change)|
 |auth challenge, retrying|||`H1C_ISSUE_HANDSHAKE2`||
 |stream opened by the peer||`HEADERS`|||
 |stream let onto its connection||||`H2_WAITING_TO_SEND_HEADERS`|

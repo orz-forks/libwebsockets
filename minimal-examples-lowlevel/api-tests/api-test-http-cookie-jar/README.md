@@ -29,6 +29,7 @@ It also checks what the jar does with the cookies it stored (issue #3688):
    result was cached for that path before the cookie was set
  - `Max-Age` sets the expiry and wins over `Expires`, in both directions
  - `Max-Age=0`, or a negative `Max-Age`, deletes the cookie
+ - an `Expires` is UTC, whatever the local timezone
  - a `Max-Age` or `Expires` that does not parse is ignored, not the cookie
  - a cookie with `Max-Age=4` stops being sent once it runs out (the test waits
    4.5s for it)

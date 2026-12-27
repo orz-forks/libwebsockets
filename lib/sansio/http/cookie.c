@@ -24,7 +24,7 @@
 					  "%.*s\t"\
 					  "%.*s"
 
-static const char *const mon = "janfebmaraprnayjunjulaugsepoctnovdec";
+static const char *const mon = "janfebmaraprmayjunjulaugsepoctnovdec";
 
 enum lws_cookie_nsc_f {
 	LWSC_NSC_DOMAIN,
@@ -407,94 +407,102 @@ lws_cookie_scope(struct lws *wsi, struct lws_cookie *c, const char *ads,
 	return 0;
 }
 
+/*
+ * A number of min to max digits, that ends with the token or at something else
+ * than a digit.  Returns where that is, or NULL if there is no such number.
+ */
+static const char *
+lws_cookie_date_num(const char *p, const char *end, int min, int max, int *val)
+{
+	int n = 0;
+
+	*val = 0;
+	while (p < end && *p >= '0' && *p <= '9') {
+		if (++n > max)
+			return NULL;
+		*val = *val * 10 + *p++ - '0';
+	}
+
+	return n < min ? NULL : p;
+}
+
+/* parse the date in d, that is not NUL-terminated, as RFC 6265 5.1.1 has it */
+
 static int
 lws_cookie_parse_date(const char *d, size_t len, time_t *t)
 {
-	struct tm date;
-	time_t date_t;
-	int offset = 0, i;
+	int hour = -1, min = 0, sec = 0, day = -1, month = -1, year = -1, i;
+	const char *end = d + len, *p, *q;
+	int64_t secs;
 
-	memset(&date, 0, sizeof(date));
+	while (d < end) {
+		/* the token at p, up to the next delimiter: not one is ':' */
 
-	while (len) {
-		if (isalnum((int)*d)) {
-			offset++;
-			goto next;
+		p = d;
+		while (d < end && (isalnum((unsigned char)*d) || *d == ':' ||
+				   (unsigned char)*d < 0x20 ||
+				   (unsigned char)*d > 0x7e) && *d != '\t')
+			d++;
+		if (p == d) {
+			d++;
+			continue;
 		}
-		switch (offset) {
-		case 2:
-			if (*d == ':' && len >= 6) {
-				date.tm_hour = atoi(d - 2);
-				if (date.tm_hour < 0 || date.tm_hour > 23)
-					return -1;
-				date.tm_min = atoi(d + 1);
-				if (date.tm_min < 0 || date.tm_min > 60)
-					return -1;
-				date.tm_sec = atoi(d + 4);
-				if (date.tm_sec < 0 || date.tm_sec > 61)
-					/* leap second */
-					return -1;
 
-				d += 6;
-				len -= 6;
-				offset = 0;
+		if (hour < 0) {
+			q = lws_cookie_date_num(p, d, 1, 2, &hour);
+			if (q && q < d && *q == ':')
+				q = lws_cookie_date_num(q + 1, d, 1, 2, &min);
+			else
+				q = NULL;
+			if (q && q < d && *q == ':' &&
+			    lws_cookie_date_num(q + 1, d, 1, 2, &sec))
 				continue;
-			}
-
-			if (!date.tm_mday) {
-				date.tm_mday = atoi(d - 2);
-				if (date.tm_mday < 1 || date.tm_mday > 31)
-					return -1;
-				goto next2;
-			}
-
-			if (!date.tm_year) {
-				date.tm_year = atoi(d - 2);
-				if (date.tm_year < 0 || date.tm_year > 99)
-					return -1;
-				if (date.tm_year < 70)
-					date.tm_year += 100;
-			}
-			goto next2;
-
-		case 3:
-			for (i = 0; i < 36; i += 3) {
-				if (lws_tolower(*(d - 3)) == mon[i] &&
-				    lws_tolower(*(d - 2)) == mon[i + 1] &&
-				    lws_tolower(*(d - 1)) == mon[i + 2]) {
-					date.tm_mon = i / 3;
-					break;
-				}
-			}
-			goto next2;
-
-		case 4:
-			if (!date.tm_year) {
-				date.tm_year = atoi(d - 4);
-				if (date.tm_year < 1601)
-					return -1;
-				date.tm_year -= 1900;
-			}
-			goto next2;
-
-		default:
-			goto next2;
+			hour = -1;
 		}
 
-next2:
-		offset = 0;
-next:
-		d++;
-		len--;
+		if (day < 0) {
+			if (lws_cookie_date_num(p, d, 1, 2, &day))
+				continue;
+			day = -1;
+		}
+
+		if (month < 0 && d - p >= 3) {
+			for (i = 0; i < 12; i++)
+				if (!strncasecmp(p, mon + (3 * i), 3))
+					month = i;
+			if (month >= 0)
+				continue;
+		}
+
+		if (year < 0 && !lws_cookie_date_num(p, d, 2, 4, &year))
+			year = -1;
 	}
 
-	date_t = mktime(&date);
-	if (date_t < 0)
+	if (year >= 70 && year <= 99)
+		year += 1900;
+	if (year >= 0 && year <= 69)
+		year += 2000;
+
+	if (hour < 0 || hour > 23 || min > 59 || sec > 59 ||
+	    day < 1 || day > 31 || month < 0 || year < 1601)
 		return -1;
 
-	*t = date_t;
+	/*
+	 * It is UTC, so not one for mktime(), which goes by the local timezone.
+	 * timegm() isn't everywhere, and what Windows has for it fails after the
+	 * year 3000, while cookies meant to be kept for good often have 9999.
+	 *
+	 * These are the days since 1970-01-01, counted in years that start in
+	 * March, so that the leap day is the last one.
+	 */
+	year -= month < 2;
+	secs = (int64_t)year * 365 + year / 4 - year / 100 + year / 400 +
+	       (153 * ((month + 10) % 12) + 2) / 5 + day - 1 - 719468;
+	secs = ((secs * 24 + hour) * 60 + min) * 60 + sec;
 
-	return 0;
+	*t = (time_t)secs;
+
+	return (int64_t)*t == secs ? 0 : -1;
 }
 
 /*

@@ -29,6 +29,7 @@
  *    to the paths under /a/, but not to /a itself (RFC 6265 5.1.4)
  *  - Max-Age sets the expiry, and wins over Expires (RFC 6265 5.3 step 3)
  *  - Max-Age=0 or less deletes the cookie, the usual way a server does it
+ *  - an Expires is UTC, whatever the local timezone (ctest sets one)
  *  - a Max-Age or Expires that does not parse is ignored, not the cookie
  *  - a cookie with a short Max-Age stops being sent when it runs out
  *  - a single-label host, like "localhost", gets its host-only cookies back
@@ -84,6 +85,7 @@ static const char * const set_age[] = {
 	"gone=2; Path=/",
 	"neg=3; Path=/",
 	"both=4; Path=/",
+	"epoch=9; Path=/",
 	/* Max-Age wins over an Expires that would have deleted it */
 	"maxwins=6; Expires=Wed, 01 Jan 2020 00:00:00 GMT; Max-Age=3600; Path=/",
 	/* unparseable attributes are ignored: these are session cookies */
@@ -97,6 +99,8 @@ static const char * const set_age_del[] = {
 	"neg=x; Max-Age=-1; Path=/",
 	/* Max-Age wins over an Expires that would have kept it */
 	"both=y; Expires=Thu, 01 Jan 2037 00:00:00 GMT; Max-Age=0; Path=/",
+	/* it's UTC: east of Greenwich the local time is before the epoch */
+	"epoch=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/",
 };
 
 /*
@@ -161,7 +165,8 @@ static const struct step {
 
 	{ "age.example.net",	"/age-set",	NULL, 0 },
 	{ "age.example.net",	"/get",
-		"keep=1 gone=2 neg=3 both=4 maxwins=6 badexp=7 badma=8", 0 },
+		"keep=1 gone=2 neg=3 both=4 epoch=9 maxwins=6 badexp=7 "
+		"badma=8", 0 },
 	{ "age.example.net",	"/age-del",	NULL, 0 },
 	{ "age.example.net",	"/get",
 		"keep=1 maxwins=6 badexp=7 badma=8", 0 },

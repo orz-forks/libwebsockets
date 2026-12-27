@@ -24,7 +24,9 @@ if (requirements)
 	add_test(NAME api-test-http-cookie-jar
 		 COMMAND lws-api-test-http-cookie-jar -p ${PORT_HTTP_COOKIE_JAR}
 			 --jar ${CMAKE_CURRENT_BINARY_DIR}/cookie-jar-test.txt)
+	# east of Greenwich, so that a date taken for local time is seen
 	set_tests_properties(api-test-http-cookie-jar PROPERTIES
+			     ENVIRONMENT "TZ=CST-8"
 			     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
 			     TIMEOUT 60)
 

@@ -3268,9 +3268,10 @@ lws_http_action_request(struct lws *wsi, struct lws_http_gate *g)
 	lws_metrics_tag_wsi_add(wsi, "vh", wsi->a.vhost->name);
 	lws_metrics_tag_wsi_add(wsi, "meth", method_names[g->meth]);
 
-	/* we insist on absolute paths */
+	/* we insist on absolute paths, unless the app wants to look itself */
 
-	if (!g->uri_ptr || g->uri_ptr[0] != '/') {
+	if (!g->uri_ptr ||
+	    (g->uri_ptr[0] != '/' && !wsi->a.vhost->server_raw_uri)) {
 #if (_LWS_ENABLED_LOGS & LLL_WARN)
 		char name[LWS_PEER_DESC_LEN];
 		lwsl_wsi_warn(wsi, "missing or non-absolute uri_ptr (meth=%d, "

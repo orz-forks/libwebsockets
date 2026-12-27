@@ -1599,7 +1599,10 @@ struct lws_context_creation_info {
 	 *
 	 * 1: what the client sent, with the query, to be decoded by the app.
 	 * WSI_TOKEN_HTTP_URI_ARGS is empty, and lws_get_urlarg_by_name() finds
-	 * nothing.  Mounts and LWS_SERVER_OPTION_REDIRECT_HTTP_TO_HTTPS need the
+	 * nothing.  It may be the "*" of an OPTIONS or, on h1, an absolute uri
+	 * (RFC 9112 3.2), but also something that is neither of these nor a path:
+	 * the app has to look.  By default these are all refused with a 403.
+	 * Mounts and LWS_SERVER_OPTION_REDIRECT_HTTP_TO_HTTPS need the
 	 * decoded path, so a vhost can't have them as well.  Vhosts that share a
 	 * port have to agree on it: a request is parsed before its Host: is
 	 * looked at. */

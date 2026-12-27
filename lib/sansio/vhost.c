@@ -993,9 +993,9 @@ lws_vhost_active_conns(struct lws *wsi, struct lws **nwsi, const char *adsin)
 			}
 
 			/*
-			 * ...or it left our PING unanswered: it may be dead,
-			 * and a retry of what already waits there must not end
-			 * up waiting beside it
+			 * ...or it left our PING, or quic's probes, unanswered:
+			 * it may be dead, and a retry of what already waits
+			 * there must not end up waiting beside it
 			 */
 			if (w->peer_silent) {
 				lwsl_wsi_info(w, "peer silent, not joining");

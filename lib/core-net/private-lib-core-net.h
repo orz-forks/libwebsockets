@@ -1533,7 +1533,10 @@ struct lws {
 	unsigned int			client_request_retried:1;
 	/* the request has, or had, a body to send */
 	unsigned int			client_has_body:1;
-	/* h2 network connection: the peer left our validity PING unanswered */
+	/*
+	 * h2 network connection: the peer left our validity PING unanswered.
+	 * quic one: it left LWS_QUIC_PTO_SILENT probes in a row unanswered
+	 */
 	unsigned int			peer_silent:1;
 	/* h2 / h3 network connection: the peer takes no more requests on it */
 	unsigned int			peer_goaway:1;

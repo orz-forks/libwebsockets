@@ -1160,9 +1160,9 @@ lws_quic_pto_base_us(const struct lws_quic_netconn *qn)
 
 /*
  * RFC 9002 6.2 PTO interval with exponential backoff: pto_count consecutive
- * PTO firings double the delay.  The shift is clamped so a large pto_count
- * (which the count-based death conditions do not always bound) saturates
- * instead of producing an out-of-range shift.
+ * PTO firings double the delay.  The shift is clamped, so probes keep going at
+ * 64 times the base interval, or every 10s if that's less, until the connection
+ * times out.
  *
  * While the TLS handshake is still incomplete, the backoff is capped at 4x the
  * base interval.  Pre-handshake_done, the death of a peer we have heard
@@ -1305,23 +1305,28 @@ lws_quic_pto_cb(lws_sorted_usec_list_t *sul)
 	struct lws_quic_netconn *qn = lws_container_of(sul, struct lws_quic_netconn, pto_sul);
 	if (qn && qn->nwsi) {
 		lws_quic_sul_assert_thread(qn);
-		qn->pto_count++;
+		if (qn->pto_count < UINT8_MAX)
+			qn->pto_count++;
 		/*
-		 * Pre-handshake_done, leave the death of a silent peer to the
-		 * handshake's own deadline, the wsi connect timeout on a client
-		 * and PENDING_TIMEOUT_AWAITING_CLIENT_HS_SEND on a server, so
-		 * the capped probe spacing in lws_quic_pto_delay_us() can keep
-		 * probing for the whole of it.  Otherwise the counter kills it
-		 * at ~4x base x 8 first: on a short path, a server waiting for
-		 * the client's Finished gave up after a couple of seconds of
-		 * corrupted packets, while the client, its handshake done,
-		 * carried on sending to a connection that no longer existed.
+		 * However many probes go unanswered, they don't end the
+		 * connection: RFC 9002 has no limit on them, and on a short
+		 * path eight take less than ten seconds, for which a server
+		 * may pause, or a network be away, and come back.  What ends
+		 * it is the handshake's own deadline (the wsi connect timeout
+		 * on a client, PENDING_TIMEOUT_AWAITING_CLIENT_HS_SEND on a
+		 * server), and after that the idle timeout, which our probes
+		 * don't extend (RFC 9000 10.1, lws_quic_idle_restart()).
 		 */
-		if (qn->pto_count >= 8 && qn->handshake_done) {
-			lwsl_wsi_notice(qn->nwsi, "QUIC connection dead: max PTO count (%d) reached\n", qn->pto_count);
-			lws_close_free_wsi(qn->nwsi, LWS_CLOSE_STATUS_NOSTATUS, "quic pto timeout");
-			return;
-		}
+#if defined(LWS_WITH_CLIENT)
+		if (qn->pto_count >= LWS_QUIC_PTO_SILENT && !qn->is_server &&
+		    qn->handshake_done)
+			/*
+			 * But the peer may be gone, or our path to it: until
+			 * it is heard again, new requests get a connection of
+			 * their own (lws_vhost_active_conns())
+			 */
+			qn->nwsi->peer_silent = 1;
+#endif
 
 		qn->pto_probe_needed = 2;
 #if (_LWS_ENABLED_LOGS & LLL_INFO)
@@ -7524,8 +7529,12 @@ lws_quic_idle_restart(struct lws_quic_netconn *qn, int tx)
 		if (qn->idle_tx_since_rx)
 			return;
 		qn->idle_tx_since_rx = 1;
-	} else
+	} else {
 		qn->idle_tx_since_rx = 0;
+#if defined(LWS_WITH_CLIENT)
+		qn->nwsi->peer_silent = 0;
+#endif
+	}
 
 	qn->idle_restart_us = lws_wsi_now(qn->nwsi);
 #if defined(LWS_WITH_CLIENT) && defined(LWS_ROLE_H3)

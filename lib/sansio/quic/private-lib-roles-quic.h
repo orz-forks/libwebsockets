@@ -1289,6 +1289,8 @@ int
 lws_quic_parse_transport_parameters(struct lws *wsi, const uint8_t *buf, size_t len);
 
 #define LWS_QUIC_DEFAULT_PTO_US 500000 /* 500ms baseline PTO for early dev */
+/* this many PTOs in a row and a server is taken for silent, see lws_quic_pto_cb() */
+#define LWS_QUIC_PTO_SILENT 8
 /* the most packets a PTO's probe sends again, see lws_quic_pto_requeue_app() */
 #define LWS_QUIC_PTO_RESEND_PACKETS	4
 /* RFC 9002 6.1.2 kGranularity, the least loss time threshold */

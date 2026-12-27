@@ -6177,6 +6177,28 @@ rops_tx_sent_quic(struct lws *wsi, int n)
 	return 1;
 }
 
+/*
+ * Is there a stream that asked for a turn and could use it now?  One whose
+ * credit from the peer, or the connection's, is used up waits for more of it,
+ * not for the socket: the credit asks for its turn again when it comes.
+ */
+static int
+lws_quic_child_can_write(struct lws *nwsi)
+{
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&nwsi->mux.child_list_owner)) {
+		struct lws *w = lws_container_of(d, struct lws, mux.sibling_list);
+
+		if (w->mux.requested_POLLOUT &&
+		    (lwsi_flushing_to_close(w) ||
+		     !lws_rops_fidx(w->role_ops, LWS_ROPS_tx_credit) ||
+		     lws_wsi_tx_credit(w, LWSTXCR_US_TO_PEER, 0) > 0))
+			return 1;
+	} lws_end_foreach_dll(d);
+
+	return 0;
+}
+
 static lws_handling_result_t
 rops_handle_POLLOUT_quic(struct lws *wsi)
 {
@@ -6391,20 +6413,6 @@ end_children:
 			}
 		}
 
-		int children_need_POLLOUT = 0;
-		{
-			lws_start_foreach_dll(struct lws_dll2 *, d,
-					lws_dll2_get_head(&wsi->mux.child_list_owner)) {
-				struct lws *w_child = lws_container_of(d,
-						struct lws, mux.sibling_list);
-				if (w_child->mux.requested_POLLOUT) {
-					children_need_POLLOUT = 1;
-					break;
-				}
-			}
-			lws_end_foreach_dll(d);
-		}
-
 		{
 			/*
 			 * Same reentrancy-safe situation as the post-RX loop
@@ -6431,13 +6439,14 @@ end_children:
 		/*
 		 * The poll flag is IO's: the answer says whether to keep it.
 		 * Frames of ours are waiting: keep POLLOUT, unless quic's own
-		 * limits blocked the send (not the socket) and no child wants
-		 * a turn, when the ACK that lifts them re-arms us.  So does an
-		 * ACK the socket refused: it's no frame, but it's still owed.
+		 * limits blocked the send, not the socket.  A UDP socket can
+		 * always be written, so asking it then would have the event
+		 * loop spin until the ACK, the pacer or the PTO that ends the
+		 * block, and they ask again, for the children as well.  An
+		 * ACK the socket refused is no frame, but it's still owed.
 		 */
 		if (have_pending_tx || (eagain_blocked && qn->tx_pkt.has_ack))
-			return (blocked && !eagain_blocked &&
-				!children_need_POLLOUT) ?
+			return (blocked && !eagain_blocked) ?
 				LWS_HP_RET_DROP_POLLOUT : LWS_HP_RET_BAIL_OK;
 
 		/*
@@ -6445,16 +6454,8 @@ end_children:
 		 * POLLOUT (it went to LRS_ISSUING_FILE and asked for its
 		 * next fragment); otherwise IO drops it.
 		 */
-		{
-			lws_start_foreach_dll(struct lws_dll2 *, d,
-					lws_dll2_get_head(&wsi->mux.child_list_owner)) {
-				struct lws *w = lws_container_of(d, struct lws,
-								 mux.sibling_list);
-				if (w->mux.requested_POLLOUT)
-					return LWS_HP_RET_BAIL_OK;
-			}
-			lws_end_foreach_dll(d);
-		}
+		if (lws_quic_child_can_write(wsi))
+			return LWS_HP_RET_BAIL_OK;
 	}
 
 	return LWS_HP_RET_DROP_POLLOUT;

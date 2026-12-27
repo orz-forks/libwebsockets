@@ -3027,9 +3027,24 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 			break;
 		}
 
-		if (!lws_hdr_total_length(h2n->swsi, WSI_TOKEN_HTTP_COLON_PATH) ||
-		    !lws_hdr_total_length(h2n->swsi, WSI_TOKEN_HTTP_COLON_METHOD) ||
-		    !lws_hdr_total_length(h2n->swsi, WSI_TOKEN_HTTP_COLON_SCHEME) ||
+		p = lws_hdr_simple_ptr(h2n->swsi, WSI_TOKEN_HTTP_COLON_METHOD);
+
+		/*
+		 * RFC 9113 8.5: a CONNECT has no :scheme or :path, just the
+		 * :authority to connect to.  As on h1, that is its uri.
+		 */
+		if (p && !strcmp(p, "CONNECT") &&
+		    !lws_hdr_extant(h2n->swsi, WSI_TOKEN_COLON_PROTOCOL) &&
+		    !lws_hdr_extant(h2n->swsi, WSI_TOKEN_HTTP_COLON_PATH) &&
+		    !lws_hdr_extant(h2n->swsi, WSI_TOKEN_HTTP_COLON_SCHEME))
+			h2n->swsi->stream.ah->frag_index[WSI_TOKEN_CONNECT] =
+				h2n->swsi->stream.ah->frag_index[
+					WSI_TOKEN_HTTP_COLON_AUTHORITY];
+
+		if (!p || !p[0] ||
+		    (!lws_hdr_total_length(h2n->swsi, WSI_TOKEN_CONNECT) &&
+		     (!lws_hdr_total_length(h2n->swsi, WSI_TOKEN_HTTP_COLON_PATH) ||
+		      !lws_hdr_total_length(h2n->swsi, WSI_TOKEN_HTTP_COLON_SCHEME))) ||
 		     lws_hdr_total_length(h2n->swsi, WSI_TOKEN_HTTP_COLON_STATUS) ||
 		     lws_hdr_extant(h2n->swsi, WSI_TOKEN_CONNECTION)) {
 			if (lws_h2_goaway(wsi, H2_ERR_PROTOCOL_ERROR,
@@ -3102,13 +3117,20 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 			break;
 		}
 
-		p = lws_hdr_simple_ptr(h2n->swsi, WSI_TOKEN_HTTP_COLON_METHOD);
+		if (!lws_http_mux_method_valid(h2n->swsi, p)) {
+			if (lws_h2_rst_stream(h2n->swsi, H2_ERR_PROTOCOL_ERROR,
+					      ":method is not a token"))
+				return 1;
+			break;
+		}
+
 		/*
 		 * duplicate :path into the individual method uri header
 		 * index, so that it looks the same as h1 in the ah
 		 */
 		for (n = 0; n < (int)LWS_ARRAY_SIZE(method_names); n++)
-			if (p && !strcasecmp(p, method_names[n])) {
+			if (!lws_hdr_total_length(h2n->swsi, WSI_TOKEN_CONNECT) &&
+			    lws_http_mux_method_is(h2n->swsi, p, method_names[n])) {
 				h2n->swsi->stream.ah->frag_index[method_index[n]] =
 						h2n->swsi->stream.ah->frag_index[
 				                     WSI_TOKEN_HTTP_COLON_PATH];

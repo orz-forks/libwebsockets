@@ -1491,6 +1491,10 @@ lws_h1_srv_strict(struct lws *wsi)
 	return lwsi_role_server(wsi) && !wsi->mux_substream;
 }
 
+#if defined(LWS_WITH_SERVER) && (defined(LWS_ROLE_H2) || defined(LWS_ROLE_H3))
+#define LWS_H1_SRV_ANY_METHOD
+#endif
+
 /*
  * Whether the head has had its first line's method token, ie, on a server,
  * whether we are past the request line and on the header lines
@@ -1505,7 +1509,29 @@ lws_h1_method_seen(const struct allocated_headers *ah)
 		if (ah->frag_index[methods[m]])
 			return 1;
 
+#if defined(LWS_H1_SRV_ANY_METHOD)
+	/* a method lws has no token for, see lws_h1_srv_any_method() */
+	if (ah->frag_index[WSI_TOKEN_HTTP_COLON_PATH])
+		return 1;
+#endif
+
 	return 0;
+}
+
+/*
+ * Whether we are on the request target of an h1 request with a method lws has
+ * no token for
+ */
+
+static int
+lws_h1_on_any_method_uri(struct lws *wsi)
+{
+#if defined(LWS_H1_SRV_ANY_METHOD)
+	return !wsi->mux_substream &&
+	       wsi->stream.ah->parser_state == WSI_TOKEN_HTTP_COLON_PATH;
+#else
+	return 0;
+#endif
 }
 
 /*
@@ -1582,6 +1608,84 @@ lws_h1_srv_awaits_request_line(struct lws *wsi)
 
 	return !lws_h1_method_seen(wsi->stream.ah);
 }
+
+#if defined(LWS_H1_SRV_ANY_METHOD)
+/* starts with the names of methods[], in its order */
+extern const char * const method_names[];
+
+/*
+ * .server_any_http_method: one byte of an h1 request line's method.  It's kept
+ * as it comes, the lextable can't be asked: it has lowercase names, and "patch"
+ * is not "PATCH" here.
+ *
+ * What a method lws has no token for leaves in the ah is what an h2 or h3
+ * request with it does: its name in WSI_TOKEN_HTTP_COLON_METHOD and its uri in
+ * WSI_TOKEN_HTTP_COLON_PATH.
+ *
+ * Returns 0 if there's more of it to come, else LWS_H1_METHOD_ENDED if this was
+ * the SP after it, *token is where its uri goes then, or why there's none.
+ */
+
+enum {
+	LWS_H1_METHOD_ENDED = 1,
+	LWS_H1_METHOD_BAD,
+	LWS_H1_METHOD_TOO_LARGE
+};
+
+static int
+lws_h1_srv_any_method(struct lws *wsi, unsigned char c, unsigned int *token)
+{
+	struct allocated_headers *ah = wsi->stream.ah;
+	unsigned int m, len;
+
+	if (!ah->lextable_pos) {
+		/* the first byte.  Not 0 also says that there was one */
+		ah->unk_pos = ah->pos;
+		ah->lextable_pos = -1;
+	}
+
+	if (c != ' ' && !lws_http_token_char_valid(c))
+		return LWS_H1_METHOD_BAD;
+
+	if (lws_pos_in_bounds(wsi))
+		return LWS_H1_METHOD_TOO_LARGE;
+
+	if (c != ' ') {
+		ah->data[ah->pos++] = (char)c;
+
+		return 0;
+	}
+
+	len = ah->pos - ah->unk_pos;
+	if (!len)
+		return LWS_H1_METHOD_BAD;
+	ah->data[ah->pos++] = '\0';
+
+	for (m = 0; m < LWS_ARRAY_SIZE(methods); m++)
+		if (!strcmp(&ah->data[ah->unk_pos], method_names[m])) {
+			/* the token says it all */
+			ah->pos = ah->unk_pos;
+			ah->unk_pos = 0;
+			*token = methods[m];
+
+			return LWS_H1_METHOD_ENDED;
+		}
+
+	if (ah->nfrag + 1 >= (int)LWS_ARRAY_SIZE(ah->frags))
+		return LWS_H1_METHOD_TOO_LARGE;
+
+	ah->nfrag++;
+	ah->frags[ah->nfrag].offset = ah->unk_pos;
+	ah->frags[ah->nfrag].len = (uint16_t)len;
+	ah->frags[ah->nfrag].nfrag = 0;
+	ah->frags[ah->nfrag].flags = 2;
+	ah->frag_index[WSI_TOKEN_HTTP_COLON_METHOD] = ah->nfrag;
+	ah->unk_pos = 0;
+	*token = WSI_TOKEN_HTTP_COLON_PATH;
+
+	return LWS_H1_METHOD_ENDED;
+}
+#endif
 
 /*
  * The h1 lextable is also hpack's and qpack's name table, and lws' own token
@@ -1830,7 +1934,8 @@ lws_parse(struct lws *wsi, unsigned char *buf, int *len)
 			for (m = 0; m < LWS_ARRAY_SIZE(methods); m++)
 				if (ah->parser_state == methods[m])
 					break;
-			if (m == LWS_ARRAY_SIZE(methods)) {
+			if (m == LWS_ARRAY_SIZE(methods) &&
+			    !lws_h1_on_any_method_uri(wsi)) {
 				/*
 				 * It was not any of the methods, but a header's
 				 * value.  The OWS in front of it is not part
@@ -2045,6 +2150,26 @@ swallow:
 			if (c == ':' && !ah->lextable_pos &&
 			    lws_h1_srv_strict(wsi) && lws_h1_method_seen(ah))
 				goto bad_name;
+
+#if defined(LWS_H1_SRV_ANY_METHOD)
+			if (wsi->a.vhost->server_any_http_method &&
+			    lws_h1_srv_awaits_request_line(wsi)) {
+				switch (lws_h1_srv_any_method(wsi, c, &n)) {
+				case LWS_H1_METHOD_ENDED:
+					goto start_value;
+				case LWS_H1_METHOD_BAD:
+					if (lws_check_opt(wsi->a.vhost->options,
+		    LWS_SERVER_OPTION_FALLBACK_TO_APPLY_LISTEN_ACCEPT_CONFIG))
+						return LPR_DO_FALLBACK;
+					goto bad_request_line;
+				case LWS_H1_METHOD_TOO_LARGE:
+					goto too_large;
+				default:
+					break;
+				}
+				break;
+			}
+#endif
 
 			if (c >= 'A' && c <= 'Z')
 				c = (unsigned char)(c + 'a' - 'A');
@@ -2329,6 +2454,9 @@ nope:
 					n = WSI_TOKEN_ORIGIN;
 #endif
 
+#if defined(LWS_H1_SRV_ANY_METHOD)
+start_value:
+#endif
 				ah->parser_state = (uint8_t)
 							(WSI_TOKEN_GET_URI + n);
 				ah->ups = URIPS_IDLE;
@@ -2509,7 +2637,8 @@ too_large:
 		unsigned int code = HTTP_STATUS_REQ_HEADER_FIELDS_TOO_LARGE;
 
 		for (m = 0; m < LWS_ARRAY_SIZE(methods); m++)
-			if (ah->parser_state == methods[m])
+			if (ah->parser_state == methods[m] ||
+			    lws_h1_on_any_method_uri(wsi))
 				code = HTTP_STATUS_REQ_URI_TOO_LONG;
 
 		/*

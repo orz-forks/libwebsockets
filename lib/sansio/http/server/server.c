@@ -1427,6 +1427,38 @@ lws_http_get_uri_and_method(struct lws *wsi, char **puri_ptr, int *puri_len)
 	return -1;
 }
 
+#if defined(LWS_ROLE_H2) || defined(LWS_ROLE_H3)
+int
+lws_http_mux_method_valid(struct lws *wsi, const char *method)
+{
+	if (!wsi->a.vhost->server_any_http_method)
+		return 1;
+
+	if (!*method)
+		return 0;
+
+	while (*method)
+		if (!lws_http_token_char_valid((unsigned char)*method++))
+			return 0;
+
+	return 1;
+}
+
+int
+lws_http_mux_method_is(struct lws *wsi, const char *method, const char *name)
+{
+	return !(wsi->a.vhost->server_any_http_method ?
+			strcmp(method, name) : strcasecmp(method, name));
+}
+#endif
+
+int
+lws_http_request_has_body(struct lws *wsi)
+{
+	return wsi->http.rx_content_length &&
+	       !lws_http_mux_body_ended_by_peer(wsi);
+}
+
 /*
  * The protocol that is the app for a mount: the one a callback mount names,
  * otherwise the vhost's first.  It verifies the mount's basic auth
@@ -2780,6 +2812,9 @@ lws_http_request_body_framing(struct lws *wsi)
 	     lws_hdr_total_length(wsi, WSI_TOKEN_PATCH_URI) ||
 	     lws_hdr_total_length(wsi, WSI_TOKEN_PUT_URI)
 #endif
+			||
+	     /* the ones lws doesn't know may have one, so any may */
+	     wsi->a.vhost->server_any_http_method
 	    )) {
 		wsi->http.rx_content_length = max_body;
 		if (!wsi->http.rx_content_remain)
@@ -3143,6 +3178,20 @@ lws_http_action_request(struct lws *wsi, struct lws_http_gate *g)
 				"Oversized headers");
 		return lws_http_gate_bail(wsi, g);
 	}
+
+#if defined(LWS_ROLE_H2) || defined(LWS_ROLE_H3)
+	/*
+	 * CONNECT mounts are only for h1, that can turn the connection raw, so
+	 * nothing is allowed for one on a stream.  The rest of the connection's
+	 * streams are not affected.  lws_handshake_server() answers h1's.
+	 */
+	if (wsi->mux_substream && lws_hdr_total_length(wsi, WSI_TOKEN_CONNECT) &&
+	    !lws_hdr_extant(wsi, WSI_TOKEN_COLON_PROTOCOL)) {
+		_lws_return_http_status(wsi, HTTP_STATUS_METHOD_NOT_ALLOWED,
+					NULL, WSI_TOKEN_HTTP_ALLOW, "");
+		return lws_http_gate_bail(wsi, g);
+	}
+#endif
 
 	g->meth = lws_http_get_uri_and_method(wsi, &g->uri_ptr, &g->uri_len);
 	if (g->meth < 0) {

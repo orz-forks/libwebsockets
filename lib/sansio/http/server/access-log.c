@@ -152,10 +152,12 @@ lws_prepare_access_log_info(struct lws *wsi, char *uri_ptr, int uri_len, int met
 		strcpy(da, "01/Jan/1970:00:00:00 +0000");
 
 #if defined(LWS_ROLE_H2)
-	if (wsi->mux_substream) {
+	if (wsi->mux_substream ||
+	    lws_hdr_extant(wsi, WSI_TOKEN_HTTP_COLON_METHOD)) {
 		/*
-		 * :method is peer-chosen text on h2; take a bounded, escaped
-		 * copy rather than pointing into the ah
+		 * :method is peer-chosen text, on h1 too if it's one lws has
+		 * no token for; take a bounded, escaped copy rather than
+		 * pointing into the ah
 		 */
 		if (lws_hdr_copy(wsi, me_buf, sizeof(me_buf),
 				 WSI_TOKEN_HTTP_COLON_METHOD) > 0) {

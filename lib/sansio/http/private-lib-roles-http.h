@@ -316,6 +316,23 @@ lws_http_field_name_char_valid(unsigned char c, int first)
 int
 lws_http_token_is_field_name(int n);
 
+/* One byte of a token (RFC 9110 5.6.2), eg, a method */
+static LWS_INLINE int
+lws_http_token_char_valid(unsigned char c)
+{
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+	       (c >= '0' && c <= '9') || (c && strchr("!#$%&'*+-.^_`|~", c));
+}
+
+#if defined(LWS_WITH_SERVER)
+/* Is the :method of an h2 / h3 request one that the vhost can take at all? */
+int
+lws_http_mux_method_valid(struct lws *wsi, const char *method);
+/* ...and is it the known one \p name? */
+int
+lws_http_mux_method_is(struct lws *wsi, const char *method, const char *name);
+#endif
+
 struct lws_pt_role_http {
 	lws_dll2_owner_t ah_owner; /* allocated but not necessarily in use */
 	struct lws *ah_wait_list;

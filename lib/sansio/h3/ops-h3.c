@@ -3112,8 +3112,21 @@ lws_h3_rx_stream_data(struct lws *wsi, const uint8_t *buf, size_t len)
 						(nwsi && nwsi->quic.qn) ? nwsi->quic.qn->is_server : -1,
 						wsi->h3.seen_pseudo_method, wsi->h3.seen_pseudo_scheme, wsi->h3.seen_pseudo_path);
 					if (nwsi && nwsi->quic.qn && nwsi->quic.qn->is_server) {
-						/* Request headers must have :method, :scheme, :path, and :authority */
-						if (!wsi->h3.seen_pseudo_method || !wsi->h3.seen_pseudo_scheme || !wsi->h3.seen_pseudo_path || !wsi->h3.seen_pseudo_authority) {
+						const char *meth = lws_hdr_simple_ptr(wsi, WSI_TOKEN_HTTP_COLON_METHOD);
+						/*
+						 * RFC 9114 4.4: a CONNECT has no
+						 * :scheme or :path, just the
+						 * :authority to connect to
+						 */
+						int is_connect = meth && !strcmp(meth, "CONNECT") &&
+								 !wsi->h3.seen_pseudo_protocol &&
+								 !wsi->h3.seen_pseudo_scheme &&
+								 !wsi->h3.seen_pseudo_path;
+
+						/* Any other request must have :method, :scheme, :path, and :authority */
+						if (!wsi->h3.seen_pseudo_method ||
+						    (!is_connect && (!wsi->h3.seen_pseudo_scheme || !wsi->h3.seen_pseudo_path)) ||
+						    !wsi->h3.seen_pseudo_authority) {
 							lwsl_wsi_notice(wsi, "H3 MESSAGE_ERROR: Missing mandatory pseudo-headers!");
 							lws_quic_enter_closing_state(nwsi, LWS_H3_MESSAGE_ERROR, 0, 1);
 							return 1;
@@ -3231,13 +3244,28 @@ lws_h3_rx_stream_data(struct lws *wsi, const uint8_t *buf, size_t len)
 						WSI_TOKEN_CONNECT,
 						WSI_TOKEN_HEAD_URI,
 					};
-					for (int n = 0; n < (int)LWS_ARRAY_SIZE(method_names); n++) {
-						if (p && !strcasecmp(p, method_names[n])) {
+
+#if defined(LWS_WITH_SERVER)
+					if (p && lwsi_role_server(wsi) &&
+					    !lws_http_mux_method_valid(wsi, p)) {
+						lwsl_wsi_notice(wsi, "H3 MESSAGE_ERROR: :method is not a token");
+						if (wsi->quic.qs)
+							wsi->quic.qs->close_app_err = LWS_H3_MESSAGE_ERROR;
+						return 1;
+					}
+
+					for (int n = 0; p && n < (int)LWS_ARRAY_SIZE(method_names); n++) {
+						if (lws_http_mux_method_is(wsi, p, method_names[n])) {
+							/* a CONNECT's uri is its :authority, as on h1 */
 							wsi->stream.ah->frag_index[method_index[n]] =
-								wsi->stream.ah->frag_index[WSI_TOKEN_HTTP_COLON_PATH];
+								wsi->stream.ah->frag_index[
+									wsi->h3.seen_pseudo_path ?
+										WSI_TOKEN_HTTP_COLON_PATH :
+										WSI_TOKEN_HTTP_COLON_AUTHORITY];
 							break;
 						}
 					}
+#endif
 					
 					lwsl_debug("H3_TRACE: HEADERS frame complete for wsi %p. :authority len=%d (%s), HOST len=%d (%s), vhost=%s\n",
 						wsi,

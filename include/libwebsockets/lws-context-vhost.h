@@ -1565,6 +1565,24 @@ struct lws_context_creation_info {
 	 * of lws.  One that is not a token (RFC 9110 5.6.2), and so would break
 	 * the request line, fails the connect call. */
 
+	uint8_t				server_any_http_method;
+	/**< VHOST: which methods a server's requests may have.
+	 *
+	 * 0, the default: "GET", "POST", "OPTIONS", "HEAD", "PUT", "PATCH",
+	 * "DELETE" and "CONNECT", in any case.  Another one, eg, "PROPFIND", is
+	 * answered 501 on h1, and given to the app on h2 and h3.  There, only
+	 * "POST", "PUT" and "PATCH" have a body without a Content-Length.
+	 *
+	 * 1: any token (RFC 9110 5.6.2), and their case matters, so "patch" is not
+	 * "PATCH".  For one that is not in the list above
+	 * lws_http_get_uri_and_method() says LWSHUMETH_COLON_PATH whatever the
+	 * http version, and WSI_TOKEN_HTTP_COLON_METHOD has its name.  On h1 that
+	 * takes a build with h2 or h3, the tokens are theirs.  What is not a token
+	 * is answered 400 on h1, and has its stream reset on h2 and h3.  All may
+	 * have a body on h2 and h3, lws_http_request_has_body() says if one does.
+	 *
+	 * A plain CONNECT is not one the app gets with either: it needs a mount. */
+
 	uint8_t				ss_proxy_tcp_allow_remote;
 	/**< CONTEXT: 0 (the default), or 1 to let an SS proxy listening on
 	 * tcp (lws_ss_proxy_create() with a port) bind to an address that is

@@ -1079,6 +1079,20 @@ enum {
 LWS_VISIBLE LWS_EXTERN int LWS_WARN_UNUSED_RESULT
 lws_http_get_uri_and_method(struct lws *wsi, char **puri_ptr, int *puri_len);
 
+/**
+ * lws_http_request_has_body() - does a body come with this request
+ *
+ * \param wsi: the server connection or stream, in its LWS_CALLBACK_HTTP
+ *
+ * Returns 0 if the request has none, eg, because an h2 or h3 client ended the
+ * stream with the headers.  Otherwise returns 1, and
+ * LWS_CALLBACK_HTTP_BODY_COMPLETION says when all of it came.  That may still be
+ * nothing at all, if an h2 or h3 client sends no Content-Length and ends the
+ * stream later.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_http_request_has_body(struct lws *wsi);
+
 #if defined(LWS_WITH_HTTP_BASIC_AUTH) && defined(LWS_WITH_SERVER)
 /**
  * lws_http_basic_auth_user() - the user name basic auth accepted

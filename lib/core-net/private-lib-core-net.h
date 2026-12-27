@@ -958,6 +958,7 @@ struct lws_vhost {
 	uint16_t mux_reset_window_secs;
 	uint8_t client_h1_parallel; /* 0 = all queue on a single h1 one */
 	uint8_t client_any_http_method; /* 1 = "RAW" etc are http too */
+	uint8_t server_any_http_method; /* 1 = the app gets any token */
 };
 
 #if defined(LWS_WITH_DHT)

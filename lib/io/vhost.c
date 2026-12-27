@@ -277,6 +277,7 @@ lws_create_vhost(struct lws_context *context,
 	vh->client_h1_parallel		= info->client_h1_parallel;
 	vh->client_any_http_method	= info->client_any_http_method;
 	vh->server_any_http_method	= info->server_any_http_method;
+	vh->server_raw_uri		= info->server_raw_uri;
 	vh->http_body_grace_secs	= info->http_body_grace_secs ?
 					  info->http_body_grace_secs : 20;
 	vh->http_response_stall_secs	= info->http_response_stall_secs;

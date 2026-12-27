@@ -1583,6 +1583,23 @@ struct lws_context_creation_info {
 	 *
 	 * A plain CONNECT is not one the app gets with either: it needs a mount. */
 
+	uint8_t				server_raw_uri;
+	/**< VHOST: what a server's app gets as the uri of a request.
+	 *
+	 * 0, the default: the path, with each %xx as the byte it stands for, and
+	 * without dot-segments and repeated slashes.  The query is decoded too,
+	 * and is in WSI_TOKEN_HTTP_URI_ARGS, a fragment for each arg.  Put back
+	 * together it can be another one: a "%26" in an arg is an '&' then.  A
+	 * %xx that is not one, or stands for a control character, refuses the
+	 * request.
+	 *
+	 * 1: what the client sent, with the query, to be decoded by the app.
+	 * WSI_TOKEN_HTTP_URI_ARGS is empty, and lws_get_urlarg_by_name() finds
+	 * nothing.  Mounts and LWS_SERVER_OPTION_REDIRECT_HTTP_TO_HTTPS need the
+	 * decoded path, so a vhost can't have them as well.  Vhosts that share a
+	 * port have to agree on it: a request is parsed before its Host: is
+	 * looked at. */
+
 	uint8_t				no_extended_connect;
 	/**< VHOST: if a server's h2 and h3 connections can carry ws, and h3 also
 	 * WebTransport.  A client asks for either with an extended CONNECT

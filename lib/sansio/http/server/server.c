@@ -1114,6 +1114,9 @@ lws_http_protocol_reachable(struct lws *wsi, const struct lws_protocols *pcol,
  *  - any gate on a CONNECT mount, which nothing applies, or on a "gzip://"
  *    mount, which means "no mount"
  *
+ *  - any mount, on a vhost with .server_raw_uri: "/%61dmin" would not match
+ *    "/admin", nor would "/x/../admin"
+ *
  * Returns 0 if the mounts may be used, else -1 having logged why not.
  */
 int
@@ -1123,6 +1126,14 @@ lws_http_mounts_check(struct lws_vhost *vh, const struct lws_http_mount *mounts)
 	const struct lws_http_mount *m, *im, *c;
 	const char *why = NULL;
 	int hops;
+
+	if (vh->server_raw_uri &&
+	    (mounts || lws_check_opt(vh->options,
+				LWS_SERVER_OPTION_REDIRECT_HTTP_TO_HTTPS))) {
+		lwsl_vhost_err(vh, "mounts and the redirect to https need "
+				   "decoded uris");
+		return -1;
+	}
 
 	for (m = mounts; m; m = m->mount_next) {
 		int gated = m->basic_auth_login_file || m->auth_mask;

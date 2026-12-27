@@ -8,6 +8,7 @@
  * .server_any_http_method on the vhost and without, and if
  * lws_http_request_has_body() is right about their bodies.  And that with
  * .no_extended_connect, h2 does not offer the extended CONNECT, nor take it.
+ * And that the app gets the uri as it was sent with .server_raw_uri.
  *
  * The app answers with what it was given.  The client is a raw one, that sends
  * the bytes of each request itself.
@@ -30,12 +31,14 @@ struct leg {
 	const char	*expect;	/* has to come from the server */
 	const char	*without;	/* and before that, this must not */
 	uint8_t		no_ext;		/* .no_extended_connect */
+	uint8_t		raw;		/* .server_raw_uri */
 	uint8_t		any;
 	uint8_t		app;		/* how many requests the app gets */
 	uint8_t		split;		/* send it byte by byte */
 };
 
 #define H1(_m, _r)	_m " /a HTTP/1.1\r\nHost: x\r\n" _r
+#define URI(_u)		"GET " _u " HTTP/1.1\r\nHost: x\r\n\r\n"
 
 static const struct leg legs[] = {
 	/* h1: what lws knows, whatever the case */
@@ -66,7 +69,7 @@ static const struct leg legs[] = {
 	{ .h1 = H1("PROPFIND", "\r\n") H1("LOCK", "\r\n") H1("GET", "\r\n"),
 	  .expect = "GET /a body 0 0", .any = 1, .app = 3 },
 	{ .h1 = "LOCK /a/../b//c?d=e HTTP/1.1\r\nHost: x\r\n\r\n",
-	  .expect = "LOCK /b/c body 0 0", .any = 1, .app = 1 },
+	  .expect = "LOCK /b/c [d=e] body 0 0", .any = 1, .app = 1 },
 	/* starts like one lws knows, and is the start of one */
 	{ .h1 = H1("GETX", "\r\n"),
 	  .expect = "GETX /a body 0 0", .any = 1, .app = 1 },
@@ -121,6 +124,35 @@ static const struct leg legs[] = {
 	{ .method = "GET", .path = "/a",
 	  .expect = "GET /a body 0 0", .without = "[OFFERED", .no_ext = 1,
 	  .app = 1 },
+
+	/* the uri: decoded, with its args split */
+
+	{ .h1 = URI("/a%2fb%23c?x=1%262&y"),
+	  .expect = "GET /a/b#c [x=1&2] [y] body 0 0", .app = 1 },
+	{ .h1 = URI("/a/../b//c"),
+	  .expect = "GET /b/c body 0 0", .app = 1 },
+	{ .h1 = URI("/a%zz"),			.expect = " 403 " },
+	{ .method = "GET", .path = "/a%2fb%23c?x=1%262&y",
+	  .expect = "GET /a/b#c [x=1&2] [y] body 0 0", .app = 1 },
+
+	/* the uri: raw */
+
+	{ .h1 = URI("/a%2fb%23c?x=1%262&y"),
+	  .expect = "GET /a%2fb%23c?x=1%262&y body 0 0", .raw = 1, .app = 1 },
+	{ .h1 = URI("/a%2fb%23c?x=1%262&y"), .split = 1,
+	  .expect = "GET /a%2fb%23c?x=1%262&y body 0 0", .raw = 1, .app = 1 },
+	{ .h1 = URI("/a/../b//c/..?d+/../e;?"),
+	  .expect = "GET /a/../b//c/..?d+/../e;? body 0 0", .raw = 1, .app = 1 },
+	{ .h1 = URI("/a%zz%0a%2"),
+	  .expect = "GET /a%zz%0a%2 body 0 0", .raw = 1, .app = 1 },
+	{ .h1 = URI("/a\x01"),			.expect = " 403 ", .raw = 1 },
+	{ .h1 = URI("?a"),			.expect = " 403 ", .raw = 1 },
+	{ .h1 = URI("%2fa"),			.expect = " 403 ", .raw = 1 },
+	{ .method = "GET", .path = "/a%2fb%23c?x=1%262&y",
+	  .expect = "GET /a%2fb%23c?x=1%262&y body 0 0", .raw = 1, .app = 1 },
+	{ .method = "GET", .path = "/a%zz%0a%2",
+	  .expect = "GET /a%zz%0a%2 body 0 0", .raw = 1, .app = 1 },
+	{ .method = "GET", .path = "/a\x01",	.expect = "[GOAWAY 1]", .raw = 1 },
 };
 
 struct app_pss {
@@ -152,7 +184,7 @@ callback_app(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 	uint8_t buf[LWS_PRE + 1024], *start = &buf[LWS_PRE], *p = start,
 		*end = &buf[sizeof(buf) - 1];
 	struct app_pss *pss = (struct app_pss *)user;
-	char name[64], *uri;
+	char name[64], *uri, *t;
 	int n, uri_len;
 
 	switch (reason) {
@@ -167,8 +199,13 @@ callback_app(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 				return -1;
 		} else
 			lws_strncpy(name, names[n], sizeof(name));
-		lws_snprintf(pss->text, sizeof(pss->text), "%s %.*s", name,
-			     uri_len, uri);
+		t = pss->text + lws_snprintf(pss->text, sizeof(pss->text),
+					     "%s %.*s", name, uri_len, uri);
+		for (n = 0; lws_hdr_copy_fragment(wsi, name, sizeof(name),
+					WSI_TOKEN_HTTP_URI_ARGS, n) >= 0; n++)
+			t += lws_snprintf(t, sizeof(pss->text) -
+					  lws_ptr_diff_size_t(t, pss->text),
+					  " [%s]", name);
 		pss->rx = 0;
 		pss->has_body = !!lws_http_request_has_body(wsi);
 		if (!pss->has_body)
@@ -312,10 +349,11 @@ came(const struct leg *l, const char *what)
 				if (rx[m + 1] == 8)
 					t += lws_snprintf(t, 16, "[OFFERED %u]",
 							  rx[m + 5]);
+		/* the last byte of the error code, a GOAWAY's is behind an id */
 		if (rx[pos + 3] == 3 || rx[pos + 3] == 7)
 			t += lws_snprintf(t, 16, "[%s %u]",
 					  rx[pos + 3] == 3 ? "RST" : "GOAWAY",
-					  rx[pos + 9 + n - 1]);
+					  rx[pos + 9 + (rx[pos + 3] == 3 ? 3 : 7)]);
 		pos += 9 + n;
 	}
 
@@ -430,13 +468,22 @@ next_leg(lws_sorted_usec_list_t *sul)
 	i.address = server_addr;
 	i.host = server_addr;
 	i.port = port + (legs[cur].h1 ? 0 : 2) + legs[cur].any +
-		 (legs[cur].no_ext ? 2 : 0);
+		 (legs[cur].no_ext ? 2 : 0) +
+		 (legs[cur].raw ? (legs[cur].h1 ? 5 : 4) : 0);
 	i.method = "RAW";
 	i.local_protocol_name = "peer";
 
 	if (!lws_client_connect_via_info(&i))
 		leg_done(1);
 }
+
+static const struct lws_http_mount mount = {
+	.mountpoint		= "/",
+	.mountpoint_len		= 1,
+	.origin			= "app",
+	.origin_protocol	= LWSMPRO_CALLBACK,
+	.protocol		= "app",
+};
 
 static void
 sigint_handler(int sig)
@@ -447,7 +494,7 @@ sigint_handler(int sig)
 int main(int argc, const char **argv)
 {
 	static const char * const names[] = { "h1", "h1-any", "h2", "h2-any",
-						"h2-no-ext" };
+						"h2-no-ext", "h1-raw", "h2-raw" };
 	struct lws_context_creation_info info;
 	const char *p;
 	int n = 0;
@@ -484,14 +531,25 @@ int main(int argc, const char **argv)
 	for (n = 0; n < (int)LWS_ARRAY_SIZE(names); n++) {
 		info.port = port + n;
 		info.vhost_name = names[n];
-		info.server_any_http_method = (uint8_t)(n & 1);
+		info.server_any_http_method = n == 1 || n == 3;
 		info.no_extended_connect = n == 4;
-		if (n >= 2)
+		info.server_raw_uri = n >= 5;
+		info.options = LWS_SERVER_OPTION_EXPLICIT_VHOSTS;
+		if (n >= 2 && n != 5)
 			info.options |= LWS_SERVER_OPTION_H2_PRIOR_KNOWLEDGE;
 		if (!lws_create_vhost(context, &info)) {
 			lwsl_err("Failed to create server vhost\n");
 			goto bail;
 		}
+	}
+
+	/* a mount would be matched with the undecoded path */
+	info.port = CONTEXT_PORT_NO_LISTEN_SERVER;
+	info.vhost_name = "raw-mount";
+	info.mounts = &mount;
+	if (lws_create_vhost(context, &info)) {
+		lwsl_err("a vhost got both mounts and raw uris\n");
+		failures++;
 	}
 
 	result = 1;

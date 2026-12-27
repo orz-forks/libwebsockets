@@ -1125,6 +1125,20 @@ lws_parse_urldecode(struct lws *wsi, uint8_t *_c)
 
 	// lwsl_notice("ah->ups %d\n", ah->ups);
 
+	if (wsi->a.vhost->server_raw_uri) {
+		/*
+		 * It stays in the one fragment, query and all.  What can't be
+		 * in a uri at all is refused as below
+		 */
+		if (c < 0x20 || c == 0x7f || (c == '?' &&
+					      !ah->frags[ah->nfrag].len)) {
+			lwsl_parse_fail(wsi, "refusing 0x%02X in raw uri", c);
+			return LPUR_FORBID;
+		}
+
+		return LPUR_CONTINUE;
+	}
+
 	/*
 	 * PRIORITY 1
 	 * special URI processing... convert %xx

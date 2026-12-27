@@ -3926,10 +3926,13 @@ deal_body:
 #endif
 
 	if (wsi->http.content_length_explicitly_zero &&
-	    wsi->http.method_post) {
+	    (wsi->http.method_post || wsi->mux_substream)) {
 
 		/*
-		 * POST with an explicit content-length of zero
+		 * POST with an explicit content-length of zero, or any h2 / h3
+		 * request whose body is empty: a PUT or PATCH stream ended
+		 * with its headers is complete as much as a POST one, and an
+		 * app reading a body without Content-Length waits for this.
 		 *
 		 * If we don't give the user code the empty HTTP_BODY callback,
 		 * he may become confused to hear the HTTP_BODY_COMPLETION (due

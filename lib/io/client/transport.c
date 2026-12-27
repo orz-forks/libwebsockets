@@ -439,7 +439,13 @@ int
 lws_client_transport_stage(struct lws *wsi, struct lws_pollfd *pollfd)
 {
 #if defined(LWS_WITH_TLS)
-	char ebuf[128];
+	/*
+	 * With mbedtls this takes a line for each check the peer's certificate
+	 * failed.  Two are already more than 127 bytes, and an untrusted CA is
+	 * listed last, so that was the one cut short.  All of its lines at
+	 * once are a little over 1 KiB.
+	 */
+	char ebuf[2048];
 	int n;
 #endif
 

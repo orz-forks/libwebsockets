@@ -1077,7 +1077,13 @@ lws_vhost_active_conns(struct lws *wsi, struct lws **nwsi, const char *adsin)
 						   lwsi_state(w));
 
 
-				if (lws_wsi_h3_adopt(w, wsi)) {
+				/*
+				 * Not past the streams the server allows: it
+				 * would close the connection.  Those wait on it
+				 * below until a MAX_STREAMS lets them go.
+				 */
+				if (lws_wsi_h3_can_adopt(w) &&
+				    lws_wsi_h3_adopt(w, wsi)) {
 					/* See the h2 branch above: a kept-warm
 					 * mux connection must leave LRS_IDLING so
 					 * its POLLOUT is serviced and the new

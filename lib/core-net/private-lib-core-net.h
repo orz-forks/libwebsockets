@@ -1377,6 +1377,9 @@ struct lws {
 #if defined(LWS_WITH_CLIENT)
 	struct client_info_stash	*stash;
 	char				*cli_hostname_copy;
+	/* the caller's i->fail_reason, only during his connect call */
+	char				*client_fail_reason;
+	size_t				client_fail_reason_len;
 	/*
 	 * The host of the request before its first redirect, whose
 	 * credentials it carries (see lws_client_redirect_creds_ok()), and
@@ -1509,7 +1512,7 @@ struct lws {
 	 * vhost): JIT Trust may neither move us nor learn from our verify */
 	unsigned int                    client_suppress_CONNECTION_ERROR:1;
 	/**< because the client connection creation api is still the parent of
-	 * this activity, and will report the failure */
+	 * this activity, and will report the failure (in client_fail_reason) */
 	unsigned int			tls_session_reused:1;
 	unsigned int			perf_done:1;
 	unsigned int			client_mux_substream_was:1;

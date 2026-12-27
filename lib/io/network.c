@@ -73,6 +73,28 @@ lws_errno_describe(int en, char *result, size_t len)
 		return "EHOSTUNREACH";
 	case ECONNREFUSED:
 		return "ECONNREFUSED";
+	case ECONNRESET:
+		return "ECONNRESET";
+	case ETIMEDOUT:
+		return "ETIMEDOUT";
+	case ENETUNREACH:
+		return "ENETUNREACH";
+	case EADDRNOTAVAIL:
+		return "EADDRNOTAVAIL";
+	case EAFNOSUPPORT:
+		return "EAFNOSUPPORT";
+	case EACCES:
+		return "EACCES";
+	case EPERM:
+		return "EPERM";
+	case EMFILE:
+		return "EMFILE";
+	case ENFILE:
+		return "ENFILE";
+	case ENOBUFS:
+		return "ENOBUFS";
+	case ENOMEM:
+		return "ENOMEM";
 	default:
 		break;
 	}
@@ -97,6 +119,18 @@ lws_errno_describe(int en, char *result, size_t len)
 		return "WSAETIMEDOUT";
 	case WSAECONNREFUSED:
 		return "WSAECONNREFUSED";
+	case WSAEHOSTUNREACH:
+		return "WSAEHOSTUNREACH";
+	case WSAEADDRNOTAVAIL:
+		return "WSAEADDRNOTAVAIL";
+	case WSAEAFNOSUPPORT:
+		return "WSAEAFNOSUPPORT";
+	case WSAEACCES:
+		return "WSAEACCES";
+	case WSAEMFILE:
+		return "WSAEMFILE";
+	case WSAENOBUFS:
+		return "WSAENOBUFS";
 	default:
 		break;
 	}

@@ -24,8 +24,9 @@
  *    to fit sun_path: it fails at once, inside lws_client_connect_via_info().
  *
  * The first must be told LWS_CALLBACK_CLIENT_CONNECTION_ERROR, saying why.
- * The second is told by lws_client_connect_via_info() returning NULL, and
- * must not also get a CONNECTION_ERROR.  The process must neither abort nor
+ * The second is told by lws_client_connect_via_info() returning NULL, with
+ * why in the .fail_reason buffer the caller gave, and must not also get a
+ * CONNECTION_ERROR.  The process must neither abort nor
  * (under ASan) leak or touch freed memory.  A single service thread is enough: the lock asserts are compiled
  * into any debug build with LWS_MAX_SMP > 1, whatever the thread count.
  *
@@ -48,12 +49,14 @@ static struct leg {
 	const char		*name;
 	const char		*expect;	/* in the CONNECTION_ERROR, or
 						 * NULL: refused synchronously */
+	const char		*reason;	/* what .fail_reason gets */
 	int			errored;
 	int			done;
 } legs[] = {
-	{ "NXDOMAIN",			"NXDOMAIN",		0, 0 },
+	{ "NXDOMAIN",			"NXDOMAIN",	"",	0, 0 },
 #if defined(LWS_WITH_UNIX_SOCK)
-	{ "unix path too long",		NULL,			0, 0 },
+	{ "unix path too long",		NULL,
+			"unix socket path too long",		0, 0 },
 #endif
 };
 
@@ -205,8 +208,10 @@ int main(int argc, const char **argv)
 	char longpath[300];
 #endif
 	const char *p = getenv("LWS_ASYNCDNS_PORT");
+	char reason[64];
 	struct lws_vhost *vh;
 	lws_sockaddr46 sa46;
+	struct lws *wsi;
 	int ns_port, n;
 
 	signal(SIGINT, sigint_handler);
@@ -273,6 +278,9 @@ int main(int argc, const char **argv)
 		i.protocol		= "cli";
 		i.local_protocol_name	= "cli";
 		i.opaque_user_data	= &legs[n];
+		i.fail_reason		= reason;
+		i.fail_reason_len	= sizeof(reason);
+		strcpy(reason, "stale");
 
 #if defined(LWS_WITH_UNIX_SOCK)
 		if (n == 1) {
@@ -287,7 +295,13 @@ int main(int argc, const char **argv)
 #endif
 
 		lwsl_user("%s: connecting\n", legs[n].name);
-		if (lws_client_connect_via_info(&i)) {
+		wsi = lws_client_connect_via_info(&i);
+		if (strcmp(reason, legs[n].reason)) {
+			lwsl_err("%s: unexpected reason: %s\n", legs[n].name,
+				 reason);
+			fails++;
+		}
+		if (wsi) {
 			if (!legs[n].expect) {
 				lwsl_err("%s: not refused\n", legs[n].name);
 				fails++;

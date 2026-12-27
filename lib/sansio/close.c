@@ -519,6 +519,11 @@ lws_inform_client_conn_fail(struct lws *wsi, void *arg, size_t len)
 		wsi->a.protocol->callback(wsi,
 					LWS_CALLBACK_CLIENT_CONNECTION_ERROR,
 					wsi->user_space, arg, len);
+	else
+		if (wsi->client_fail_reason && arg)
+			lws_strnncpy(wsi->client_fail_reason,
+				     (const char *)arg, len,
+				     wsi->client_fail_reason_len);
 }
 #endif
 

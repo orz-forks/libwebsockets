@@ -301,6 +301,14 @@ struct lws_client_connect_info {
 	lws_sockfd_type	transport_fd;
 	/**< with transport: the fd the event loop watches for the connection */
 
+	char		*fail_reason;
+	/**< NULL, or a buffer that gets why the connection failed, if that is
+	 * before lws_client_connect_via_info() returns.  There is no
+	 * LWS_CALLBACK_CLIENT_CONNECTION_ERROR to say so then, only the NULL
+	 * return.  It gets the empty string if no reason is known. */
+	size_t		fail_reason_len;
+	/**< size of the fail_reason buffer */
+
 	/* Add new things just above here ---^
 	 * This is part of the ABI, don't needlessly break compatibility
 	 *

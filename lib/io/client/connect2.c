@@ -743,8 +743,14 @@ solo:
 	if (n == LADNS_RET_FAILED_WSI_CLOSED)
 		return NULL;
 
-	if (n == LADNS_RET_FAILED)
+	if (n == LADNS_RET_FAILED) {
+		static const char cce[] =
+				"dns lookup could not start "
+				"(is a nameserver configured?)";
+
+		lws_inform_client_conn_fail(wsi, (void *)cce, sizeof(cce) - 1);
 		goto failed1;
+	}
 
 	return wsi;
 #endif

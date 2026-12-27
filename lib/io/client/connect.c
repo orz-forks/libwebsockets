@@ -90,6 +90,9 @@ __lws_client_connect_via_info(const struct lws_client_connect_info *i)
 	const char *alpn = i->alpn;
 	int tsi;
 
+	if (i->fail_reason && i->fail_reason_len)
+		i->fail_reason[0] = '\0';
+
 	if (i->context->requested_stop_internal_loops) {
 		lws_client_transport_fd_drop(i);
 		return NULL;
@@ -212,6 +215,8 @@ __lws_client_connect_via_info(const struct lws_client_connect_info *i)
 	 * caller without needing to call through to protocol CONNECTION_ERROR.
 	 */
 	wsi->client_suppress_CONNECTION_ERROR = 1;
+	wsi->client_fail_reason = i->fail_reason;
+	wsi->client_fail_reason_len = i->fail_reason_len;
 
 	if (i->keep_warm_secs)
 		wsi->keep_warm_secs = i->keep_warm_secs;
@@ -625,12 +630,14 @@ __lws_client_connect_via_info(const struct lws_client_connect_info *i)
 			lws_client_pwsi_clear(i, pwsi_entry, wsi_started);
 	}
 
-	if (wsi)
+	if (wsi) {
 		/*
 		 * If it subsequently fails, report CONNECTION_ERROR,
 		 * because we're going to return a non-error return now.
 		 */
 		wsi->client_suppress_CONNECTION_ERROR = 0;
+		wsi->client_fail_reason = NULL;
+	}
 
 	return wsi;
 

@@ -1547,7 +1547,6 @@ ads_known:
 
 			lws_metrics_caliper_report(wsi->cal_conn, METRES_NOGO);
 
-#if defined(_DEBUG)
 #if defined(LWS_WITH_UNIX_SOCK)
 			if (!wsi->io->unix_skt) {
 #endif
@@ -1573,7 +1572,6 @@ ads_known:
 				cce = dcce;
 				lwsl_wsi_info(wsi, "%s", cce);
 			}
-#endif
 #endif
 			if (is_parallel)
 				lwsl_wsi_notice(wsi, "parallel racer failed connect() synchronously");

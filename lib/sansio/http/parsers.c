@@ -857,6 +857,32 @@ int lws_hdr_copy(struct lws *wsi, char *dst, int len,
 }
 
 #if defined(LWS_WITH_CUSTOM_HEADERS)
+/*
+ * The custom header a name is for, or 0: the first with that name.  But one can
+ * be there several times, and lws_hdr_custom_name_foreach() tells of each: if
+ * name is the pointer it gave, not a copy, it's for that very one.
+ */
+static ah_data_idx_t
+lws_hdr_custom_find(struct lws *wsi, const char *name, int nlen)
+{
+	struct allocated_headers *ah = wsi->stream.ah;
+	ah_data_idx_t ll = ah->unk_ll_head, first = 0;
+
+	while (ll && ll + UHO_NAME < ah->data_length) {
+		if (nlen == lws_ser_ru16be((uint8_t *)&ah->data[ll + UHO_NLEN])) {
+			if (name == &ah->data[ll + UHO_NAME])
+				return ll;
+			if (!first && !strncmp(name, &ah->data[ll + UHO_NAME],
+					       (unsigned int)nlen))
+				first = ll;
+		}
+
+		ll = lws_ser_ru32be((uint8_t *)&ah->data[ll + UHO_LL]);
+	}
+
+	return first;
+}
+
 int
 lws_hdr_custom_length(struct lws *wsi, const char *name, int nlen)
 {
@@ -865,20 +891,11 @@ lws_hdr_custom_length(struct lws *wsi, const char *name, int nlen)
 	if (!wsi->stream.ah)
 		return -1;
 
-	ll = wsi->stream.ah->unk_ll_head;
-	while (ll) {
-		if (ll + UHO_NAME >= wsi->stream.ah->data_length)
-			return -1;
-		if (nlen == lws_ser_ru16be(
-			(uint8_t *)&wsi->stream.ah->data[ll + UHO_NLEN]) &&
-		    !strncmp(name, &wsi->stream.ah->data[ll + UHO_NAME], (unsigned int)nlen))
-			return lws_ser_ru16be(
-				(uint8_t *)&wsi->stream.ah->data[ll + UHO_VLEN]);
+	ll = lws_hdr_custom_find(wsi, name, nlen);
+	if (!ll)
+		return -1;
 
-		ll = lws_ser_ru32be((uint8_t *)&wsi->stream.ah->data[ll + UHO_LL]);
-	}
-
-	return -1;
+	return lws_ser_ru16be((uint8_t *)&wsi->stream.ah->data[ll + UHO_VLEN]);
 }
 
 int
@@ -893,26 +910,18 @@ lws_hdr_custom_copy(struct lws *wsi, char *dst, int len, const char *name,
 
 	*dst = '\0';
 
-	ll = wsi->stream.ah->unk_ll_head;
-	while (ll) {
-		if (ll + UHO_NAME >= wsi->stream.ah->data_length)
-			return -1;
-		if (nlen == lws_ser_ru16be(
-			(uint8_t *)&wsi->stream.ah->data[ll + UHO_NLEN]) &&
-		    !strncmp(name, &wsi->stream.ah->data[ll + UHO_NAME], (unsigned int)nlen)) {
-			n = lws_ser_ru16be(
-				(uint8_t *)&wsi->stream.ah->data[ll + UHO_VLEN]);
-			if (n + 1 > len)
-				return -1;
-			strncpy(dst, &wsi->stream.ah->data[ll + UHO_NAME + (unsigned int)nlen], (unsigned int)n);
-			dst[n] = '\0';
+	ll = lws_hdr_custom_find(wsi, name, nlen);
+	if (!ll)
+		return -1;
 
-			return n;
-		}
-		ll = lws_ser_ru32be((uint8_t *)&wsi->stream.ah->data[ll + UHO_LL]);
-	}
+	n = lws_ser_ru16be((uint8_t *)&wsi->stream.ah->data[ll + UHO_VLEN]);
+	if (n + 1 > len)
+		return -1;
+	strncpy(dst, &wsi->stream.ah->data[ll + UHO_NAME + (unsigned int)nlen],
+		(unsigned int)n);
+	dst[n] = '\0';
 
-	return -1;
+	return n;
 }
 
 int

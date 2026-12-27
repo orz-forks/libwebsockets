@@ -8,7 +8,8 @@
  * .server_any_http_method on the vhost and without, and if
  * lws_http_request_has_body() is right about their bodies.  And that with
  * .no_extended_connect, h2 does not offer the extended CONNECT, nor take it.
- * And that the app gets the uri as it was sent with .server_raw_uri.
+ * And that the app gets the uri as it was sent with .server_raw_uri, and every
+ * value of a custom header sent several times.
  *
  * The app answers with what it was given.  The client is a raw one, that sends
  * the bytes of each request itself.
@@ -35,6 +36,7 @@ struct leg {
 	uint8_t		any;
 	uint8_t		app;		/* how many requests the app gets */
 	uint8_t		split;		/* send it byte by byte */
+	uint8_t		custom;		/* h2: send custom headers */
 };
 
 #define H1(_m, _r)	_m " /a HTTP/1.1\r\nHost: x\r\n" _r
@@ -61,7 +63,7 @@ static const struct leg legs[] = {
 	{ .h1 = H1("PROPFIND", "Content-Length: 4\r\n\r\ndata"),
 	  .expect = "PROPFIND /a body 1 4", .any = 1, .app = 1 },
 	{ .h1 = "\r\n" H1("PROPFIND", "X-Unknown: y\r\nContent-Length: 4\r\n\r\ndata"),
-	  .expect = "PROPFIND /a body 1 4", .any = 1, .app = 1, .split = 1 },
+	  .expect = "PROPFIND /a x-unknown:y body 1 4", .any = 1, .app = 1, .split = 1 },
 	{ .h1 = H1("PROPFIND", "Transfer-Encoding: chunked\r\n\r\n"
 			       "4\r\ndata\r\n0\r\n\r\n"),
 	  .expect = "PROPFIND /a body 1 4", .any = 1, .app = 1 },
@@ -153,6 +155,13 @@ static const struct leg legs[] = {
 	{ .method = "GET", .path = "/a%zz%0a%2",
 	  .expect = "GET /a%zz%0a%2 body 0 0", .raw = 1, .app = 1 },
 	{ .method = "GET", .path = "/a\x01",	.expect = "[GOAWAY 1]", .raw = 1 },
+
+	/* custom headers: one that repeats, around another */
+
+	{ .h1 = H1("GET", "x-a: 1\r\nx-b: 22\r\nX-A: 333\r\n\r\n"),
+	  .expect = "GET /a x-a:1 x-b:22 x-a:333 first 1 body 0 0", .app = 1 },
+	{ .method = "GET", .path = "/a", .custom = 1,
+	  .expect = "GET /a x-a:1 x-b:22 x-a:333 first 1 body 0 0", .app = 1 },
 };
 
 struct app_pss {
@@ -175,6 +184,25 @@ static unsigned int heard;
 static void
 next_leg(lws_sorted_usec_list_t *sul);
 
+struct custom {
+	struct lws	*wsi;
+	char		*p, *end;
+};
+
+static void
+custom_cb(const char *name, int nlen, void *opaque)
+{
+	struct custom *c = (struct custom *)opaque;
+	char value[16];
+	int n = lws_hdr_custom_length(c->wsi, name, nlen);
+
+	if (n != lws_hdr_custom_copy(c->wsi, value, sizeof(value), name, nlen))
+		n = -1;
+
+	c->p += lws_snprintf(c->p, lws_ptr_diff_size_t(c->end, c->p),
+			     " %.*s%s", nlen, name, n < 0 ? "?" : value);
+}
+
 static int
 callback_app(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 	     void *in, size_t len)
@@ -184,7 +212,8 @@ callback_app(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 	uint8_t buf[LWS_PRE + 1024], *start = &buf[LWS_PRE], *p = start,
 		*end = &buf[sizeof(buf) - 1];
 	struct app_pss *pss = (struct app_pss *)user;
-	char name[64], *uri, *t;
+	struct custom c;
+	char name[64], *uri;
 	int n, uri_len;
 
 	switch (reason) {
@@ -199,13 +228,20 @@ callback_app(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 				return -1;
 		} else
 			lws_strncpy(name, names[n], sizeof(name));
-		t = pss->text + lws_snprintf(pss->text, sizeof(pss->text),
-					     "%s %.*s", name, uri_len, uri);
+		c.wsi = wsi;
+		c.p = pss->text;
+		c.end = pss->text + sizeof(pss->text);
+		c.p += lws_snprintf(c.p, sizeof(pss->text), "%s %.*s", name,
+				    uri_len, uri);
 		for (n = 0; lws_hdr_copy_fragment(wsi, name, sizeof(name),
 					WSI_TOKEN_HTTP_URI_ARGS, n) >= 0; n++)
-			t += lws_snprintf(t, sizeof(pss->text) -
-					  lws_ptr_diff_size_t(t, pss->text),
-					  " [%s]", name);
+			c.p += lws_snprintf(c.p, lws_ptr_diff_size_t(c.end, c.p),
+					    " [%s]", name);
+		lws_hdr_custom_name_foreach(wsi, custom_cb, &c);
+		/* asked for by name, it's the first */
+		if (lws_hdr_custom_copy(wsi, name, sizeof(name), "x-a:", 4) >= 0)
+			lws_snprintf(c.p, lws_ptr_diff_size_t(c.end, c.p),
+				     " first %s", name);
 		pss->rx = 0;
 		pss->has_body = !!lws_http_request_has_body(wsi);
 		if (!pss->has_body)
@@ -281,6 +317,20 @@ hpack_literal(uint8_t *p, uint8_t name, const char *value)
 	return len + 2;
 }
 
+/* the same, with a literal name */
+static size_t
+hpack_custom(uint8_t *p, const char *name, const char *value)
+{
+	size_t len = strlen(name);
+
+	p[0] = 0;
+	p[1] = (uint8_t)len;
+	memcpy(p + 2, name, len);
+
+	/* leaves the name's last byte as it is */
+	return len + 1 + hpack_literal(p + len + 1, p[len + 1], value);
+}
+
 static void
 compose(const struct leg *l)
 {
@@ -299,15 +349,14 @@ compose(const struct leg *l)
 		block[n++] = 0x86; /* :scheme http */
 		n += hpack_literal(block + n, 4 /* :path */, l->path);
 	}
-	if (l->protocol) {
-		block[n++] = 0; /* a literal name too */
-		block[n++] = 9;
-		memcpy(block + n, ":protocol", 9);
-		n += 8;
-		/* leaves the name's last byte as it is */
-		n += hpack_literal(block + n, block[n], l->protocol);
-	}
+	if (l->protocol)
+		n += hpack_custom(block + n, ":protocol", l->protocol);
 	n += hpack_literal(block + n, 1 /* :authority */, "x");
+	if (l->custom) {
+		n += hpack_custom(block + n, "x-a", "1");
+		n += hpack_custom(block + n, "x-b", "22");
+		n += hpack_custom(block + n, "x-a", "333");
+	}
 	h2_frame(1 /* HEADERS */,
 		 (uint8_t)(4 /* END_HEADERS */ |
 			   (l->path && !l->data && !l->protocol)),

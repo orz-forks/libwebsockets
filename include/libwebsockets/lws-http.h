@@ -604,6 +604,11 @@ typedef void (*lws_hdr_custom_fe_cb_t)(const char *name, int nlen, void *opaque)
  * This api returns -1 on error else 0. Use lws_hdr_custom_copy() to get the
  * values of headers. Lws must be built with LWS_WITH_CUSTOM_HEADERS (on by
  * default) to use this api.
+ *
+ * A header the peer sent several times is told of as often, in order.  Its
+ * values are had by giving lws_hdr_custom_length() and lws_hdr_custom_copy()
+ * the name pointer the callback got.  For a copy of the name, they find the
+ * first one.
  */
 LWS_VISIBLE LWS_EXTERN int
 lws_hdr_custom_name_foreach(struct lws *wsi, lws_hdr_custom_fe_cb_t cb, void *opaque);

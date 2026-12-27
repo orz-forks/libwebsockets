@@ -2796,8 +2796,9 @@ int lws_add_http2_header_by_name(struct lws *wsi, const unsigned char *name,
 		}
 	}
 
-	if (wsi->mux_substream && !strncmp((const char *)name,
-					     "transfer-encoding", (unsigned int)len)) {
+	/* all of the name, or it would drop "t" and "transfer" as well */
+	if (wsi->mux_substream && len == 17 &&
+	    !strncasecmp((const char *)name, "transfer-encoding", 17)) {
 		lwsl_header("rejecting %s\n", name);
 
 		return 0;

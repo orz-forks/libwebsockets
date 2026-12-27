@@ -133,6 +133,7 @@ enum reason {
 	REASON_GIVEN,
 	REASON_DEFAULT,		/* close without lws_close_reason() */
 	REASON_NO_STATUS,	/* an empty Close frame */
+	REASON_BAD_STATUS,	/* a status that may not be in a Close */
 };
 
 enum stall {
@@ -178,6 +179,8 @@ static const struct leg legs[] = {
 	{ "h1, server-initiated, no status",	"cli",	   "http/1.1", 0, 1, REASON_NO_STATUS, 0, 0, 0, 0, 0 },
 	{ "h2, client-initiated, no status",	"cli",	   "h2",       1, 0, REASON_NO_STATUS, 0, 0, 0, 0, 0 },
 	{ "h2, server-initiated, no status",	"cli",	   "h2",       1, 1, REASON_NO_STATUS, 0, 0, 0, 0, 0 },
+	{ "h1, client-initiated, bad status",	"cli",	   "http/1.1", 0, 0, REASON_BAD_STATUS, 0, 0, 0, 0, 0 },
+	{ "h1, server-initiated, bad status",	"cli",	   "http/1.1", 0, 1, REASON_BAD_STATUS, 0, 0, 0, 0, 0 },
 #if defined(LWS_ROLE_H3)
 	/* ws over h3, RFC 9220: extended CONNECT on an h3 stream */
 	{ "h3, client-initiated",		"cli",	   "h3",       1, 0, 0, 0, 0, 0, 0, 0 },
@@ -359,11 +362,15 @@ leg_done_check(void)
 			return;
 		}
 	} else {
-		if (!peer_close_seen) {
+		if (legs[cur].default_reason == REASON_BAD_STATUS) {
+			if (peer_close_seen) {
+				fail_leg("peer was told of a bad close frame");
+				return;
+			}
+		} else if (!peer_close_seen) {
 			fail_leg("peer never saw the close frame");
 			return;
-		}
-		if (!peer_close_ok) {
+		} else if (!peer_close_ok) {
 			fail_leg("close code / reason did not survive");
 			return;
 		}
@@ -427,6 +434,9 @@ give_reason(struct lws *wsi, enum lws_close_status code, const char *reason)
 	case REASON_NO_STATUS:
 		lws_close_reason(wsi, LWS_CLOSE_STATUS_NO_STATUS, NULL, 0);
 		break;
+	case REASON_BAD_STATUS:
+		lws_close_reason(wsi, LWS_CLOSE_STATUS_ABNORMAL_CLOSE, NULL, 0);
+		break;
 	}
 }
 
@@ -438,6 +448,11 @@ close_matches(void *in, size_t len, int code, const char *reason)
 
 	if (legs[cur].default_reason == REASON_NO_STATUS)
 		return !len;
+	if (legs[cur].default_reason == REASON_BAD_STATUS) {
+		/* only the answer comes, see leg_done_check() */
+		code = LWS_CLOSE_STATUS_PROTOCOL_ERR;
+		reason = "";
+	}
 	if (legs[cur].default_reason == REASON_DEFAULT) {
 		code = LWS_CLOSE_STATUS_NORMAL;
 		reason = "";

@@ -290,6 +290,7 @@ lws_ws_client_rx_sm(struct lws *wsi, unsigned char c)
 	int callback_action = LWS_CALLBACK_CLIENT_RECEIVE;
 	struct lws_ext_pm_deflate_rx_ebufs pmdrx;
 	unsigned short close_code;
+	int bad_status = 0;
 	unsigned char *pp;
 	int handled, m, n;
 #if !defined(LWS_WITHOUT_EXTENSIONS)
@@ -734,9 +735,10 @@ spill:
 				) {
 					pp[0] = (LWS_CLOSE_STATUS_PROTOCOL_ERR >> 8) & 0xff;
 					pp[1] = LWS_CLOSE_STATUS_PROTOCOL_ERR & 0xff;
+					bad_status = 1;
 				}
 			}
-			if (user_callback_handle_rxflow(
+			if (!bad_status && user_callback_handle_rxflow(
 					wsi->a.protocol->callback, wsi,
 					LWS_CALLBACK_WS_PEER_INITIATED_CLOSE,
 					wsi->user_space, pp,

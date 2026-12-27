@@ -2271,13 +2271,22 @@ void lws_http_close_immortal(struct lws *wsi) {
 			nwsi->immortal_substream_count);
 	assert(nwsi->immortal_substream_count);
 	nwsi->immortal_substream_count--;
-	if (!nwsi->immortal_substream_count)
-		/*
-		 * since we closed the only immortal stream on this nwsi, we
-		 * need to reapply a normal timeout regime to the nwsi
-		 */
-		lws_set_timeout(nwsi, PENDING_TIMEOUT_HTTP_KEEPALIVE_IDLE,
-				lws_wsi_keepalive_timeout_eff(nwsi));
+	if (nwsi->immortal_substream_count)
+		return;
+
+	/*
+	 * since we closed the only immortal stream on this nwsi, we
+	 * need to reapply a normal timeout regime to the nwsi
+	 */
+#if defined(LWS_ROLE_QUIC)
+	if (nwsi->quic.qn && nwsi->quic.qn->is_server) {
+		/* it has its own, that knows what quic still has to deliver */
+		lws_quic_server_idle_check(nwsi);
+		return;
+	}
+#endif
+	lws_set_timeout(nwsi, PENDING_TIMEOUT_HTTP_KEEPALIVE_IDLE,
+			lws_wsi_keepalive_timeout_eff(nwsi));
 }
 
 void lws_mux_mark_immortal(struct lws *wsi) {

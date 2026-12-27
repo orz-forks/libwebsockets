@@ -47,11 +47,23 @@
  * Counted, the lost probe held most of the window, and the answer could go
  * only in the probe of a PTO.
  *
+ * And for a third connection,
+ *
+ * silence: after some short answers, the client GETs a longer one, and as the
+ * server gets the request, the NAT starts to drop everything, both ways: the
+ * server's answer, and its ack of the request.  Both sides' PTOs send probe after
+ * probe.  Only once the NAT saw more of them from each than the eight that used to
+ * end a connection does it pass everything again.  The connection must still be
+ * there on both sides, and the answer come whole: only the idle timeout ends it
+ * (RFC 9000 10.1).
+ *
  * wsi/quic_stats has the server log, as each connection goes, how many times
  * it found persistent congestion, and how many packets took stream data for
- * the first time only as a PTO's probe, past a full congestion window.  One
- * connection must have found persistent congestion and the other not, and
- * neither may have sent stream data first in a PTO's probe.
+ * the first time only as a PTO's probe, past a full congestion window.  Only the
+ * second connection must have found persistent congestion, and none may have sent
+ * stream data first in a PTO's probe.  (In the silence there is data for each
+ * probe to send again, which takes the packet it was in out of flight: none is
+ * left to be found lost.)
  */
 
 #include <libwebsockets.h>
@@ -70,10 +82,21 @@
 #define QLP_SETTLE_US		(300 * LWS_US_PER_MS)
 /* the held answer: two packets of the path's size */
 #define QLP_HELD_LEN		2400
+/*
+ * Short answers the silence's connection has first.  The handshake's RTT, with
+ * its crypto in it, is several times the path's, and the PTOs go by it: ten of
+ * them came close to the idle timeout on a busy machine
+ */
+#define QLP_WARM_UP		20
+/* this many probes from each side go unanswered in the silence */
+#define QLP_SILENT_PROBES	10
+/* a PTO is 25ms at least: what comes this long after the last is a new one's */
+#define QLP_PTO_APART_US	(10 * LWS_US_PER_MS)
 
 enum {
 	QLP_PHASE_NO_CONGESTION,
 	QLP_PHASE_CONGESTION,
+	QLP_PHASE_SILENCE,
 
 	QLP_PHASE_COUNT
 };
@@ -84,6 +107,7 @@ enum {
 	QLP_PROBE_AGAIN,	/* dropped it once, waiting for it again */
 	QLP_PROBES,		/* dropped it again: the PTO probes come */
 	QLP_PROBE_THIRD,	/* P4 passed: congestion drops the probe again */
+	QLP_SILENT,		/* nothing goes, either way */
 	QLP_DONE,		/* everything goes */
 };
 
@@ -101,7 +125,10 @@ static struct lws *nat_in[QLP_PHASE_COUNT], *nat_out[QLP_PHASE_COUNT],
 static lws_sockaddr46 nat_client[QLP_PHASE_COUNT], nat_srv;
 static int port_srv = 7720, phase, state, pto_probes, timed_out, fails,
 	   completed[QLP_PHASE_COUNT], cli_dropped[QLP_PHASE_COUNT],
-	   probes_seen[QLP_PHASE_COUNT], held_released, stats_lines;
+	   probes_seen[QLP_PHASE_COUNT], held_released, stats_lines,
+	   /* in the silence: the client's, and the server's */
+	   silent_probes[2], warmed_up;
+static lws_usec_t silent_last[2];
 static size_t body_len[QLP_PHASE_COUNT];
 /* the server connections' stats, in the order they went */
 static uint64_t srv_pc[QLP_PHASE_COUNT], srv_pto_fresh[QLP_PHASE_COUNT];
@@ -219,10 +246,34 @@ qlp_drops(int n)
 	return n < 4;
 }
 
+/* a datagram dropped in the silence, of the client or of the server */
+static void
+qlp_silent(int server)
+{
+	lws_usec_t now = lws_now_usecs();
+
+	if (now - silent_last[server] > QLP_PTO_APART_US)
+		silent_probes[server]++;
+	silent_last[server] = now;
+
+	if (silent_probes[0] >= QLP_SILENT_PROBES &&
+	    silent_probes[1] >= QLP_SILENT_PROBES) {
+		lwsl_user("  NAT: passes everything again\n");
+		state = QLP_DONE;
+	}
+}
+
 /* a datagram from the server: does it go on to the client? */
 static int
 nat_srv_dgram(size_t len)
 {
+	if (state == QLP_SILENT) {
+		qlp_silent(1);
+		return 0;
+	}
+	if (phase == QLP_PHASE_SILENCE)
+		return 1;
+
 	switch (state) {
 	case QLP_PASS:
 		if (len < QLP_PROBE_MIN)
@@ -312,6 +363,10 @@ callback_nat(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 			cli_dropped[phase]++;
 			return 0;
 		}
+		if (n == phase && state == QLP_SILENT) {
+			qlp_silent(0);
+			return 0;
+		}
 		nat_sendto(nat_out[n], in, len, &nat_srv);
 		return 0;
 	}
@@ -343,6 +398,10 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		pss->held = in && !strcmp((const char *)in, "/held");
 		if (pss->held)
 			srv_held = wsi;
+		if (phase == QLP_PHASE_SILENCE && pss->held) {
+			lwsl_user("  NAT: drops everything\n");
+			state = QLP_SILENT;
+		}
 		if (lws_add_http_common_headers(wsi, HTTP_STATUS_OK,
 				"text/plain", pss->held ? QLP_HELD_LEN : 2,
 				&p, end) ||
@@ -399,9 +458,15 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		return 0;
 
 	case LWS_CALLBACK_COMPLETED_CLIENT_HTTP:
+		if (phase == QLP_PHASE_SILENCE && warmed_up < QLP_WARM_UP) {
+			warmed_up++;
+			body_len[phase] = 0;
+			lws_sul_schedule(cx, 0, &sul_next, qlp_next, 1);
+			break;
+		}
 		/* the connection stays up, for the server's probes */
 		completed[phase] = 1;
-		if (phase == QLP_PHASE_CONGESTION)
+		if (phase != QLP_PHASE_NO_CONGESTION)
 			lws_sul_schedule(cx, 0, &sul_next, qlp_next,
 					 QLP_SETTLE_US);
 		break;
@@ -409,6 +474,14 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 	case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
 		lwsl_err("%s: connection error: %s\n", __func__,
 			 in ? (const char *)in : "(null)");
+		lws_default_loop_exit(cx);
+		break;
+
+	case LWS_CALLBACK_CLOSED_CLIENT_HTTP:
+		/* a completed request's stream closes too */
+		if (state != QLP_SILENT || timed_out)
+			break;
+		lwsl_err("%s: closed before the answer came\n", __func__);
 		lws_default_loop_exit(cx);
 		break;
 
@@ -442,13 +515,15 @@ qlp_get(const char *path)
 	i.vhost			= vh_cli[phase];
 	i.address		= "127.0.0.1";
 	i.port			= (int)local_port(nat_in[phase]);
-	i.host			= "localhost";
+	/* the address, or the silence's requests don't share a connection */
+	i.host			= i.address;
 	i.origin		= "localhost";
 	i.path			= path;
 	i.method		= "GET";
 	i.alpn			= "h3";
 	i.protocol		= "qlp-cli";
 	i.ssl_connection	= LCCSCF_USE_SSL | LCCSCF_ALLOW_SELFSIGNED |
+				  LCCSCF_PIPELINE |
 				  LCCSCF_SKIP_SERVER_CERT_HOSTNAME_CHECK;
 	/* this is about the quic connection, not a fallback to tcp */
 	i.disable_h3_fallback	= 1;
@@ -468,6 +543,21 @@ qlp_next(lws_sorted_usec_list_t *sul)
 		lwsl_user("congestion: the server answers once its window "
 			  "was cut\n");
 		if (qlp_get("/held")) {
+			lwsl_err("The connection could not be started\n");
+			lws_default_loop_exit(cx);
+		}
+		return;
+	}
+
+	if (phase == QLP_PHASE_CONGESTION) {
+		phase		= QLP_PHASE_SILENCE;
+		state		= QLP_PASS;
+		lwsl_user("silence: neither side hears the other for more "
+			  "than eight PTOs\n");
+	}
+
+	if (!completed[QLP_PHASE_SILENCE]) {
+		if (qlp_get(warmed_up < QLP_WARM_UP ? "/" : "/held")) {
 			lwsl_err("The connection could not be started\n");
 			lws_default_loop_exit(cx);
 		}
@@ -499,7 +589,7 @@ main(int argc, const char **argv)
 	const char *p, *cert, *key;
 	char name[16];
 	lws_fi_t fi;
-	int n;
+	int n, pc = 0;
 
 	lws_context_info_defaults(&info, NULL);
 	lws_cmdline_option_handle_builtin(argc, argv, &info);
@@ -527,6 +617,8 @@ main(int argc, const char **argv)
 		return 1;
 	}
 
+	/* the client waits for its answer through the silence */
+	info.timeout_secs = QLP_TIMEOUT_S;
 	/* a server, its clients and the NAT's sockets */
 	info.fd_limit_per_thread = 0;
 	info.options = LWS_SERVER_OPTION_EXPLICIT_VHOSTS |
@@ -606,9 +698,14 @@ bail:
 	check(!timed_out, "the phases completed in time");
 	for (n = 0; n < QLP_PHASE_COUNT; n++) {
 		check(completed[n], "the client got its answer");
+		if (n == QLP_PHASE_SILENCE)
+			continue;
 		check(probes_seen[n] == 4,
 		      "the NAT saw the server's four PTO probes");
 	}
+	check(silent_probes[0] >= QLP_SILENT_PROBES &&
+	      silent_probes[1] >= QLP_SILENT_PROBES,
+	      "both sides went on probing through the silence");
 	/*
 	 * The client must ack P2, and the NAT drop it, so only a later ack's
 	 * ranges can tell the server of P2.  With P1 to P3 all dropped, the
@@ -619,19 +716,23 @@ bail:
 	      "of P2 with it");
 	check(body_len[QLP_PHASE_CONGESTION] == QLP_HELD_LEN,
 	      "the held answer came whole");
+	check(body_len[QLP_PHASE_SILENCE] == QLP_HELD_LEN,
+	      "the answer the silence held up came whole");
 	check(stats_lines == QLP_PHASE_COUNT,
 	      "the server logged its connections' stats");
 
 	/* the connections go in no particular order */
-	lwsl_user("server: persistent congestion %llu and %llu, stream data "
-		  "first in a PTO's probe %llu and %llu\n",
-		  (unsigned long long)srv_pc[0], (unsigned long long)srv_pc[1],
-		  (unsigned long long)srv_pto_fresh[0],
-		  (unsigned long long)srv_pto_fresh[1]);
-	check(!srv_pc[0] != !srv_pc[1],
-	      "one connection found persistent congestion, the other not");
-	check(!srv_pto_fresh[0] && !srv_pto_fresh[1],
-	      "no stream data went first in a PTO's probe");
+	for (n = 0; n < QLP_PHASE_COUNT; n++) {
+		lwsl_user("server: persistent congestion %llu, stream data "
+			  "first in a PTO's probe %llu\n",
+			  (unsigned long long)srv_pc[n],
+			  (unsigned long long)srv_pto_fresh[n]);
+		pc += !!srv_pc[n];
+		check(!srv_pto_fresh[n],
+		      "no stream data went first in a PTO's probe");
+	}
+	check(pc == 1,
+	      "one connection found persistent congestion, the others not");
 
 	lwsl_user("Completed: %s\n", fails ? "FAIL" : "PASS");
 

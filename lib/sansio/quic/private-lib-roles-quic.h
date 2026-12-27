@@ -976,6 +976,8 @@ struct lws_quic_netconn {
 	uint8_t			rx_pkt_unacked:1;
 	/* server: the peer opened a request stream, see idle_check */
 	uint8_t			had_request:1;
+	/* server: no request stream, but answers not acked, see idle_check */
+	uint8_t			answer_unacked:1;
 	/*
 	 * client: the peer ended the connection without an error, or forgot
 	 * it (a Stateless Reset): a request it did not answer may go again

@@ -4292,7 +4292,8 @@ tp_ok:
 			if (parse_res >= 0 && nwsi && nwsi->quic.qn) {
 				lws_quic_idle_restart(nwsi->quic.qn, 0);
 				if (nwsi->quic.qn->is_server &&
-				    nwsi->pending_timeout == PENDING_TIMEOUT_UDP_IDLE)
+				    (nwsi->pending_timeout == PENDING_TIMEOUT_UDP_IDLE ||
+				     nwsi->quic.qn->answer_unacked))
 					lws_quic_server_idle_check(nwsi);
 			}
 
@@ -7271,6 +7272,28 @@ lws_quic_stream_cleanup(struct lws *wsi)
 	lws_free_set_NULL(wsi->quic.qs);
 }
 
+/* is there any of a request stream's data the peer did not acknowledge yet? */
+static int
+lws_quic_answer_unacked(struct lws_quic_netconn *qn)
+{
+	lws_dll2_owner_t *o[] = { &qn->in_flight[LWS_QUIC_LEVEL_APP],
+				  &qn->pending_tx[LWS_QUIC_LEVEL_APP] };
+	size_t n;
+
+	for (n = 0; n < LWS_ARRAY_SIZE(o); n++)
+		lws_start_foreach_dll(struct lws_dll2 *, d,
+				      lws_dll2_get_head(o[n])) {
+			struct lws_quic_tx_frame *f = lws_container_of(d,
+						struct lws_quic_tx_frame, list);
+
+			if ((f->type & 0xf8) == LWS_QUIC_FT_STREAM &&
+			    !(f->stream_id & 2))
+				return 1;
+		} lws_end_foreach_dll(d);
+
+	return 0;
+}
+
 /*
  * Server-side keepalive reaping.
  *
@@ -7296,13 +7319,20 @@ lws_quic_stream_cleanup(struct lws *wsi)
  * a request may be one whose request was lost and is still coming: the
  * longer first wait gives its sender's probes more of a chance.
  *
+ * A stream closes once its answer is all queued.  Until the peer acknowledged
+ * that, the connection is not idle either: tcp would go on delivering what h1
+ * and h2 wrote after they closed, but if we close, what was lost of the answer
+ * is lost for good.  A peer that went silent is left to the transport's idle
+ * timeout.
+ *
  * This is the shorter policy for connections with nothing to do: the
  * transport's own idle timeout (lws_quic_idle_start()) bounds every
  * connection, whatever its streams.
  *
  * Called when the handshake completes, when the ALPN migration has made
  * stream 0, when the peer opens a stream, when a child closes, and (to
- * refresh) when a packet is accepted while the idle timeout is armed.
+ * refresh) when a packet is accepted while the idle timeout is armed, or waits
+ * for the peer to acknowledge an answer.
  * Leaves the timeout alone if something else owns it, eg, the
  * CONNECTION_CLOSE drain in lws_quic_enter_closing_state().
  */
@@ -7316,6 +7346,8 @@ lws_quic_server_idle_check(struct lws *nwsi)
 
 	if (qn->is_closing)
 		return;
+
+	qn->answer_unacked = 0;
 
 	if (nwsi->pending_timeout != NO_PENDING_TIMEOUT &&
 	    nwsi->pending_timeout != PENDING_TIMEOUT_UDP_IDLE &&
@@ -7351,6 +7383,13 @@ lws_quic_server_idle_check(struct lws *nwsi)
 		if (nwsi->pending_timeout != PENDING_TIMEOUT_UDP_IDLE)
 			lws_set_timeout(nwsi, PENDING_TIMEOUT_UDP_IDLE,
 					nwsi->a.vhost->timeout_secs_ah_idle);
+		return;
+	}
+
+	if (lws_quic_answer_unacked(qn)) {
+		qn->answer_unacked = 1;
+		if (nwsi->pending_timeout != NO_PENDING_TIMEOUT)
+			lws_set_timeout(nwsi, NO_PENDING_TIMEOUT, 0);
 		return;
 	}
 

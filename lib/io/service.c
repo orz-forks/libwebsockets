@@ -1712,6 +1712,7 @@ _lws_service_fd_tsi(struct lws_context *context, struct lws_pollfd *pollfd,
 
 				lwsl_wsi_debug(wsi, "Session Socket %d dead",
 						    pollfd->fd);
+				lws_wsi_close_cause_set(wsi, "peer hung up", 0);
 
 				goto close_and_handled_l;
 			}
@@ -1725,6 +1726,7 @@ _lws_service_fd_tsi(struct lws_context *context, struct lws_pollfd *pollfd,
 
 			if (lws_wsi_state_parks_rx(wsi)) {
 				lwsl_wsi_debug(wsi, "dead, parked rx dropped");
+				lws_wsi_close_cause_set(wsi, "peer hung up", 0);
 
 				goto close_and_handled_l;
 			}

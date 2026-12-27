@@ -70,6 +70,7 @@ lws_ssl_capable_read(struct lws *wsi, unsigned char *buf, size_t len)
 	/* manpage: returning 0 means connection shut down */
 	if (!n || n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
 		lwsi_set_skt_unusable(wsi, 1);
+		lws_wsi_close_cause_set(wsi, "peer closed tls", 0);
 
 		return LWS_SSL_CAPABLE_ERROR;
 	}
@@ -77,6 +78,10 @@ lws_ssl_capable_read(struct lws *wsi, unsigned char *buf, size_t len)
 	if (n < 0) {
 		m = n;
 		lwsl_debug("%s: %s: ssl err %d errno %d\n", __func__, lws_wsi_tag(wsi), m, errno);
+		if (m == MBEDTLS_ERR_SSL_CONN_EOF)
+			/* the socket just ended under the tls */
+			lws_wsi_close_cause_set(wsi, "peer closed without "
+						"tls close_notify", 0);
 		if (errno == LWS_ENOTCONN)
 			/* If the socket isn't connected anymore, bail out. */
 			goto do_err1;

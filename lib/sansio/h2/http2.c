@@ -3412,6 +3412,10 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 			 * time out
 			 */
 			lwsi_set_skt_unusable(h2n->swsi, 1);
+			lws_wsi_close_cause_set(h2n->swsi, h2n->hpack_e_dep ?
+						"peer RST_STREAM, error" :
+						"peer RST_STREAM",
+						(int)h2n->hpack_e_dep);
 			lws_close_free_wsi(h2n->swsi, LWS_CLOSE_STATUS_NOSTATUS,
 					   "peer RST_STREAM");
 			h2n->swsi = NULL;

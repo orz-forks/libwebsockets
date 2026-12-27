@@ -1565,6 +1565,9 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 					 */
 					over = lws_quic_reset_budget_spend(nwsi, child);
 					lws_quic_note_refused(child, app_err_code);
+					lws_wsi_close_cause_set(child,
+						"peer reset stream, error",
+						(int)app_err_code);
 					lws_close_free_wsi(child, LWS_CLOSE_STATUS_ABNORMAL_CLOSE, "quic reset stream");
 					break;
 				}
@@ -1628,6 +1631,11 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 #endif
 			   )
 				qn->peer_gone_graceful = 1;
+
+			lws_wsi_close_cause_set(nwsi,
+				qn->peer_gone_graceful ? "peer closed quic" :
+							 "peer closed quic, error",
+				qn->peer_gone_graceful ? 0 : (int)err_code);
 
 			return -3; /* Terminate parsing and connection cleanly (Peer closed) */
 		}
@@ -1695,6 +1703,9 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 					/* as for RESET_STREAM (G-647) */
 					over = lws_quic_reset_budget_spend(nwsi, child);
 					lws_quic_note_refused(child, app_err_code);
+					lws_wsi_close_cause_set(child,
+						"peer stopped reading, error",
+						(int)app_err_code);
 					lws_close_free_wsi(child, LWS_CLOSE_STATUS_ABNORMAL_CLOSE, "quic stop sending");
 					break;
 				}

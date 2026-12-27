@@ -667,6 +667,9 @@ rops_write_role_protocol_h2(struct lws *wsi, unsigned char *buf, size_t len,
 	if (n < 0)
 		return n;
 
+	if (flags & LWS_H2_FLAG_END_STREAM)
+		wsi->h2.sent_END_STREAM = 1;
+
 	/* more of a response has gone: it is not stalled */
 	if (base != LWS_WRITE_HTTP_HEADERS)
 		lws_http_response_progress(wsi);
@@ -1968,9 +1971,15 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 
 		if (w->h2.send_END_STREAM && w->h2.long_poll) {
 			uint8_t buf[LWS_PRE + 1];
-			enum lws_write_protocol wp = 0;
+			enum lws_write_protocol wp = LWS_WRITE_HTTP_FINAL;
 
-			if (!rops_write_role_protocol_h2(w, buf + LWS_PRE, 0,
+			/*
+			 * Usually the headers had it, or the last of the body.
+			 * Then nothing may follow: a peer ends the connection,
+			 * with every stream on it, for DATA after END_STREAM
+			 */
+			if (w->h2.sent_END_STREAM ||
+			    !rops_write_role_protocol_h2(w, buf + LWS_PRE, 0,
 							 &wp)) {
 				lwsl_info("%s: %s: entering ro long poll\n",
 					  __func__, lws_wsi_tag(w));

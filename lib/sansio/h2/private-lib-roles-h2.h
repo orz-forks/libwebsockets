@@ -401,6 +401,7 @@ struct _lws_h2_related {
 	uint8_t			END_HEADERS:1;
 	uint8_t			send_END_STREAM:1;
 	uint8_t			long_poll:1;
+	uint8_t			sent_END_STREAM:1; /* not only wanted */
 	uint8_t			initialized:1;
 	/*
 	 * The request's header block did not fit: the rest of it is decoded

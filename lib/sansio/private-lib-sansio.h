@@ -987,6 +987,10 @@ lws_client_connect_4_established(struct lws *wsi, struct lws *wsi_piggyback,
 lws_handling_result_t
 lws_client_tunnel_rx(struct lws *wsi, const uint8_t *buf, size_t len,
 		     size_t *used);
+
+/* the wsi's timeout expired: if it was for a proxy's reply, tell the user */
+void
+lws_client_tunnel_timed_out(struct lws *wsi);
 #endif
 
 /*

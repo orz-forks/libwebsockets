@@ -419,4 +419,48 @@ fail:
 
 	return LWS_HPI_RET_PLEASE_CLOSE_ME;
 }
+
+/*
+ * A proxy that takes the connection but never replies.  The user asked for the
+ * origin, and may not even know there is a proxy: say it's that, and which.
+ */
+void
+lws_client_tunnel_timed_out(struct lws *wsi)
+{
+	const char *ads = NULL;
+	unsigned int port = 0;
+	char cce[192];
+	int n;
+
+	/*
+	 * The reason of the timeout is not enough: lws closes all sorts of wsi
+	 * with 1, which is also the one for the http proxy's reply
+	 */
+	if (!lwsi_in_tunnel_leg(wsi))
+		return;
+
+	switch (wsi->pending_timeout) {
+#if defined(LWS_CLIENT_HTTP_PROXYING) && \
+    (defined(LWS_ROLE_H1) || defined(LWS_ROLE_H2))
+	case PENDING_TIMEOUT_AWAITING_PROXY_RESPONSE:
+		ads = wsi->a.vhost->http.http_proxy_address;
+		port = wsi->a.vhost->http.http_proxy_port;
+		break;
+#endif
+#if defined(LWS_WITH_SOCKS5)
+	case PENDING_TIMEOUT_AWAITING_SOCKS_GREETING_REPLY:
+	case PENDING_TIMEOUT_AWAITING_SOCKS_AUTH_REPLY:
+	case PENDING_TIMEOUT_AWAITING_SOCKS_CONNECT_REPLY:
+		ads = wsi->a.vhost->socks_proxy_address;
+		port = wsi->a.vhost->socks_proxy_port;
+		break;
+#endif
+	default:
+		return;
+	}
+
+	n = lws_snprintf(cce, sizeof(cce), "Timed out waiting for proxy %s:%u",
+			 ads, port);
+	lws_inform_client_conn_fail(wsi, cce, (size_t)n);
+}
 #endif

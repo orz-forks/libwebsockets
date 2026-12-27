@@ -35,6 +35,30 @@
 #endif
 #include <dirent.h>
 
+void *
+lws_plat_sparse_alloc(size_t len)
+{
+	void *p = mmap(NULL, len, PROT_READ | PROT_WRITE,
+		       MAP_PRIVATE | MAP_ANON, -1, 0);
+
+	if (p == MAP_FAILED)
+		return NULL;
+
+#if defined(MADV_NOHUGEPAGE)
+	/* or the first write to it may take 2MB */
+	(void)madvise(p, len, MADV_NOHUGEPAGE);
+#endif
+
+	return p;
+}
+
+void
+lws_plat_sparse_free(void *p, size_t len)
+{
+	if (p)
+		munmap(p, len);
+}
+
 #if defined(LWS_WITH_NETWORK)
 /*
  * How long until the periodic checks below run again, including vhosts
@@ -159,8 +183,8 @@ lws_plat_init(struct lws_context *context,
 			context->lws_lookup_slots[n].fd = LWS_SOCK_INVALID;
 		}
 	} else {
-		context->lws_lookup = lws_zalloc(sizeof(struct lws *) *
-						 context->max_fds, "lws_lookup");
+		context->lws_lookup = lws_plat_sparse_alloc(
+				sizeof(struct lws *) * context->max_fds);
 
 		if (!context->lws_lookup) {
 			lwsl_cx_err(context, "OOM on alloc lws_lookup array "
@@ -300,8 +324,9 @@ lws_plat_context_late_destroy(struct lws_context *context)
 		lws_plugins_destroy(&context->plugin_list, NULL, NULL);
 #endif
 #if defined(LWS_WITH_NETWORK)
-	if (context->lws_lookup)
-		lws_free_set_NULL(context->lws_lookup);
+	lws_plat_sparse_free(context->lws_lookup,
+			     sizeof(struct lws *) * context->max_fds);
+	context->lws_lookup = NULL;
 	if (context->lws_lookup_slots)
 		lws_free_set_NULL(context->lws_lookup_slots);
 #endif

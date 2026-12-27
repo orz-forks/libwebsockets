@@ -219,6 +219,19 @@ delete_from_fd(const struct lws_context *context, int fd);
  #define MSG_NOSIGNAL 0
 #endif
 
+/*
+ * Zeroed memory for a table with an entry for every fd ulimit -n allows, of
+ * which few are ever used: a page only takes memory once it is written to
+ */
+
+#define LWS_HAVE_PLAT_SPARSE
+
+void *
+lws_plat_sparse_alloc(size_t len);
+
+void
+lws_plat_sparse_free(void *p, size_t len);
+
 int
 lws_plat_rawudp_broadcast(uint8_t *p, const uint8_t *canned, size_t canned_len,
 			  size_t n, int fd, const char *iface);

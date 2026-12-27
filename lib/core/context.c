@@ -42,6 +42,14 @@ extern const char *mbedtls_client_preload_filepath;
 #if defined(LWS_WITH_NETWORK)
 /* in ms */
 static uint32_t default_backoff_table[] = { 1000, 3000, 9000, 17000 };
+
+#if defined(LWS_HAVE_PLAT_SPARSE)
+#define fds_table_alloc(_len)	lws_plat_sparse_alloc(_len)
+#define fds_table_free(_p, _len) lws_plat_sparse_free(_p, _len)
+#else
+#define fds_table_alloc(_len)	lws_zalloc(_len, "fds table")
+#define fds_table_free(_p, _len) lws_free(_p)
+#endif
 #endif
 
 /**
@@ -1473,7 +1481,11 @@ lws_create_context(const struct lws_context_creation_info *info)
 	{
 		long l = sysconf(_SC_OPEN_MAX);
 
-		context->max_fds = 2560;
+		/*
+		 * No limit, or one so high that it may as well be: the tables
+		 * for this many take address space, not memory
+		 */
+		context->max_fds = 1048576;
 
 		if (l > 10000000)
 			lwsl_cx_warn(context, "unreasonable ulimit -n workaround");
@@ -1790,11 +1802,11 @@ lws_create_context(const struct lws_context_creation_info *info)
 	 */
 	n = (int)(sizeof(struct lws_pollfd) * context->count_threads *
 	    context->fd_limit_per_thread);
-	context->pt[0].fds = lws_zalloc((unsigned int)n, "fds table");
+	context->pt[0].fds = fds_table_alloc((unsigned int)n);
 	if (context->pt[0].fds == NULL ||
 	    lws_fi(&context->fic, "ctx_createfail_oom_fds")) {
 #if defined(LWS_WITH_SYS_FAULT_INJECTION)
-		lws_free(context->pt[0].fds);
+		fds_table_free(context->pt[0].fds, (unsigned int)n);
 #endif
 		lwsl_cx_err(context, "OOM allocating %d fds\n", context->max_fds);
 		goto free_context_fail;
@@ -3213,7 +3225,11 @@ next_l:
 #endif
 
 		if (context->pt[0].fds)
-			lws_free_set_NULL(context->pt[0].fds);
+			fds_table_free(context->pt[0].fds,
+				       sizeof(struct lws_pollfd) *
+				       context->count_threads *
+				       context->fd_limit_per_thread);
+		context->pt[0].fds = NULL;
 #endif
 		lws_context_deinit_ssl_library(context);
 

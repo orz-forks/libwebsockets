@@ -33,9 +33,8 @@ lws_client_http_body_pending(struct lws *wsi, int something_left_to_send)
 
 #if defined(LWS_ROLE_H1)
 	/*
-	 * An h1 client reads nothing while it sends its body (its rx policy),
-	 * so the end of the body, which only a service pass acts on, cannot
-	 * wait for the response to arrive to be noticed: a pass comes now
+	 * Only a service pass acts on the end of the body, and it cannot wait
+	 * for the response to arrive to be noticed: a pass comes now
 	 */
 	if (!something_left_to_send && !wsi->mux_substream &&
 	    lwsi_role_client(wsi) && lwsi_role_h1(wsi) &&
@@ -645,7 +644,8 @@ lws_h1_client_rx(struct lws *wsi, const uint8_t *buf, size_t len,
 		return LWS_HPI_RET_PLEASE_CLOSE_ME;
 	}
 
-	if (lwsi_state(wsi) != LRS_WAITING_SERVER_REPLY || !wsi->stream.ah) {
+	if ((lwsi_state(wsi) != LRS_WAITING_SERVER_REPLY &&
+	     lwsi_state(wsi) != LRS_ISSUE_HTTP_BODY) || !wsi->stream.ah) {
 		lwsl_wsi_err(wsi, "%s: rx in state 0x%x", __func__,
 			     lwsi_state(wsi));
 
@@ -705,21 +705,31 @@ fail:
 #endif
 
 /*
- * Our request headers went out (or the body that followed them): the
- * response is awaited, and read, which the rx policy held off until now
- * (unless the app holds rx off itself).  Returns nonzero if the wsi must be
- * closed.
+ * Our request headers went out: what comes in from now on is the response,
+ * even while the body that may follow them still goes out
  */
-int
-lws_h1_client_request_sent(struct lws *wsi)
+static void
+lws_h1_client_expect_response(struct lws *wsi)
 {
 #if defined(LWS_ROLE_H1) || defined(LWS_ROLE_H2) || defined(LWS_ROLE_H3)
 	/* prepare ourselves to do the parsing */
 	wsi->stream.ah->parser_state = WSI_TOKEN_NAME_PART;
 	wsi->stream.ah->lextable_pos = 0;
 	wsi->stream.ah->unk_pos = 0;
+	wsi->stream.ah->ues = URIES_IDLE;
 	lws_header_table_rx_snapshot(wsi);
 #endif
+}
+
+/*
+ * Our whole request went out, headers and body: only the response is awaited
+ * now, and read, unless the app holds rx off itself.  Some of its headers may
+ * have come already, so the parser is left as it is.  Returns nonzero if the
+ * wsi must be closed.
+ */
+int
+lws_h1_client_request_sent(struct lws *wsi)
+{
 	if (lwsi_state(wsi) == LRS_ISSUE_HTTP_BODY)
 		lws_wsi_event(wsi, LWS_WSIEV_REQ_BODY_SENT);
 	lws_set_timeout(wsi, PENDING_TIMEOUT_AWAITING_SERVER_RESPONSE,
@@ -767,6 +777,8 @@ lws_h1_client_issue_handshake(struct lws *wsi)
 		return -1;
 	}
 
+	lws_h1_client_expect_response(wsi);
+
 	if (wsi->client_http_body_pending || lws_has_buffered_out(wsi)) {
 		lwsl_debug("body pending\n");
 		lws_wsi_event(wsi, LWS_WSIEV_REQ_HDRS_SENT_BODY);
@@ -779,8 +791,12 @@ lws_h1_client_issue_handshake(struct lws *wsi)
 		if (lws_http_proxy_onward_body_ready(wsi))
 			lws_callback_on_writable(wsi);
 #endif
-		/* user code must ask for writable callback */
-		return 0;
+		/*
+		 * user code must ask for writable callback.  Reading was held
+		 * off until the headers had gone: the server may answer
+		 * before it has the body
+		 */
+		return lws_io_read_after_drain(wsi) ? -1 : 0;
 	}
 
 	lws_wsi_event(wsi, LWS_WSIEV_REQ_HDRS_SENT);
@@ -855,7 +871,8 @@ lws_h1_client_rx_done(struct lws *wsi)
 	if (lws_h1_client_body_done_check(wsi))
 		return LWS_HPI_RET_PLEASE_CLOSE_ME;
 
-	if (lwsi_state(wsi) == LRS_WAITING_SERVER_REPLY) {
+	if (lwsi_state(wsi) == LRS_WAITING_SERVER_REPLY ||
+	    lwsi_state(wsi) == LRS_ISSUE_HTTP_BODY) {
 		if (!wsi->stream.ah ||
 		    wsi->stream.ah->parser_state != WSI_PARSING_COMPLETE)
 			/* the block is not complete yet; the timeout guards */
@@ -899,10 +916,28 @@ lws_http_transaction_completed_client(struct lws *wsi)
 {
 	struct lws_context *cx = wsi->a.context;
 	struct lws_context_per_thread *pt = &cx->pt[(int)wsi->tsi];
-	int n;
+	int n, cut = 0;
 
 	lwsl_info("%s: %s (%s)\n", __func__, lws_wsi_tag(wsi),
 			wsi->a.protocol->name);
+
+	if (!wsi->client_mux_substream &&
+#if defined(LWS_WITH_HTTP_PROXY)
+	    /* it had sent the body before it read the response */
+	    !wsi->http.proxy_clientside &&
+#endif
+	    (wsi->client_http_body_pending || lws_has_buffered_out(wsi))) {
+		/*
+		 * h1: the response is complete before the request is.  Nobody
+		 * needs the rest of that, and nothing can follow it on the
+		 * connection: it closes, without waiting for the peer to take
+		 * what is left
+		 */
+		wsi->client_http_body_pending = 0;
+		lws_buflist_destroy_all_segments(&wsi->buflist_out);
+		lwsi_set_skt_unusable(wsi, 1);
+		cut = 1;
+	}
 
 	// if (wsi->stream.ah && wsi->stream.ah->http_response)
 	/* we're only judging if any (200, or 500 etc) http txn completed */
@@ -927,6 +962,9 @@ lws_http_transaction_completed_client(struct lws *wsi)
 			   __func__, (unsigned long)lwsi_role(wsi));
 		return -1;
 	}
+
+	if (cut)
+		return -1;
 
 	wsi->http.rx_content_length = 0;
 
@@ -1655,7 +1693,7 @@ lws_client_interpret_server_handshake(struct lws *wsi)
 	const char *meth, *cce = NULL;
 	struct allocated_headers *ah, *ah1;
 	char *p = NULL, *simp, c1;
-	int bodyless;
+	int bodyless, early;
 #if defined(LWS_ROLE_WT)
 	char wt_cce[40];
 #endif
@@ -1674,6 +1712,9 @@ lws_client_interpret_server_handshake(struct lws *wsi)
 
 		return LWS_HPI_RET_HANDLED;
 	}
+
+	early = !wsi->client_mux_substream &&
+		lwsi_state(wsi) == LRS_ISSUE_HTTP_BODY;
 
 #if defined(LWS_WITH_CONMON)
 	wsi->conmon.ciu_txn_resp = (lws_conmon_interval_us_t)
@@ -1777,6 +1818,14 @@ lws_client_interpret_server_handshake(struct lws *wsi)
 		 * nothing new may join it
 		 */
 		if (lws_client_response_says_close(wsi))
+			wsi->http.conn_type = HTTP_CONNECTION_CLOSE;
+		/*
+		 * The response came before the request was out.  The rest of
+		 * that still goes, since the server may read it before it says
+		 * more, but only until the response is complete: so no other
+		 * request can count on the connection
+		 */
+		if (early)
 			wsi->http.conn_type = HTTP_CONNECTION_CLOSE;
 	} else {
 		/* h2 and h3 streams give the status as a pseudoheader */

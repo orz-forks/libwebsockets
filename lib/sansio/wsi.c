@@ -1084,9 +1084,9 @@ lws_io_want_read(struct lws *wsi, int on)
 
 /*
  * For a role whose rx policy stopped its reading while its tx was going, a
- * partial send pending (its tx_drained) or an h1 client's request and body
- * (so nothing is generated behind it, and a level-armed POLLIN does not
- * spin): that has all gone, so it reads again.
+ * partial send pending (its tx_drained) or an h1 client's request (so nothing
+ * is generated behind it, and a level-armed POLLIN does not spin): that has
+ * all gone, so it reads again.
  * It asks through the io_ops, as the hold did, so an embedder behind them
  * hears it too.  Rx flow control, if the app has it on, keeps it off.
  * Only roles call this, from their own events: IO's service does not know

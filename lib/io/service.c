@@ -313,9 +313,10 @@ bail_die:
 /*
  * Does this wsi's state park its rx until the phase in progress ends?
  *
- * An h1 client sending its request (a queued one's turn on the connection)
- * or its request body reads nothing until that has all gone, and then the
- * response.
+ * An h1 client sending its request's headers (a queued one's turn on the
+ * connection) reads nothing until they have gone, and then the response, even
+ * while its body still goes out.  Not a proxy's onward leg, which reads the
+ * response only after the body.
  *
  * While it is holding the next request off until a clean POLLOUT, has a
  * deferred http action, is serving a file (synchronously or on a worker), is
@@ -333,8 +334,11 @@ int
 lws_wsi_state_parks_rx(struct lws *wsi)
 {
 	switch (lwsi_state(wsi)) {
-	case LRS_H1C_ISSUE_HANDSHAKE2:
+#if defined(LWS_WITH_HTTP_PROXY)
 	case LRS_ISSUE_HTTP_BODY:
+		return !!wsi->http.proxy_clientside;
+#endif
+	case LRS_H1C_ISSUE_HANDSHAKE2:
 	case LRS_TXN_COMPLETED:
 	case LRS_TXN_COMPLETING:
 	case LRS_DEFERRING_ACTION:

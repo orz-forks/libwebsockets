@@ -39,6 +39,28 @@ lws_io_tx_drained(struct lws *wsi)
 							tx_drained(wsi);
 }
 
+#if defined(LWS_WITH_CLIENT)
+/*
+ * An h1 server that refuses a request body may answer, then close with the
+ * rest of the body unread, which resets the connection.  If we are sending
+ * just then, the send is what fails, not the read: its answer is still in the
+ * kernel for us.  The read comes to the end of the connection right after it,
+ * and closes it then.
+ */
+static int
+lws_tx_failure_leaves_response(struct lws *wsi)
+{
+	return lwsi_role_client(wsi) && lwsi_role_h1(wsi) &&
+	       lwsi_close(wsi) == LCS_NONE && !wsi->do_ws &&
+#if defined(LWS_WITH_HTTP_PROXY)
+	       !wsi->http.proxy_clientside &&
+#endif
+	       (lwsi_state(wsi) == LRS_ISSUE_HTTP_BODY ||
+		lwsi_state(wsi) == LRS_WAITING_SERVER_REPLY ||
+		lwsi_state(wsi) == LRS_ESTABLISHED);
+}
+#endif
+
 /*
  * notice this returns number of bytes consumed, or -1
  */
@@ -167,6 +189,19 @@ lws_io_tx_push(struct lws *wsi, unsigned char *buf, size_t len)
 						  "tx failed", en);
 		/* we're going to close, let close know sends aren't possible */
 		lwsi_set_skt_unusable(wsi, 1);
+#if defined(LWS_WITH_CLIENT)
+		if (lws_tx_failure_leaves_response(wsi)) {
+			/*
+			 * ... once we have read what the peer left us: the
+			 * rest of the request goes nowhere, as it would have
+			 * from the kernel's buffer
+			 */
+			lws_buflist_destroy_all_segments(&wsi->buflist_out);
+
+			return draining ? (queued > 0 ? queued : 0) :
+					  (int)real_len;
+		}
+#endif
 		return -1;
 	}
 	case LWS_SSL_CAPABLE_MORE_SERVICE_READ:

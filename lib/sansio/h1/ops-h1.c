@@ -980,13 +980,12 @@ rops_rx_policy_h1(struct lws *wsi, int *flags, size_t *max)
 
 	switch (lwsi_state(wsi)) {
 	case LRS_H1C_ISSUE_HANDSHAKE2:
-	case LRS_ISSUE_HTTP_BODY:
 		/*
-		 * Our request, or its body, is still going out.  Nothing reads
-		 * until it has all gone: lws_h1_client_request_sent() reads
-		 * again then.  A server that answers early must not leave
-		 * POLLIN armed meanwhile, level-triggered with nothing taking
-		 * what it reports, a spin until the body has gone.
+		 * Our request is still going out.  Nothing reads until it has:
+		 * lws_h1_client_issue_handshake() reads again then.  A server
+		 * that sends early must not leave POLLIN armed meanwhile,
+		 * level-triggered with nothing taking what it reports, a spin
+		 * until the request has gone.
 		 */
 		if (lws_io_want_read(wsi, 0))
 			return LWS_RXPOL_CLOSE;
@@ -1003,6 +1002,22 @@ rops_rx_policy_h1(struct lws *wsi, int *flags, size_t *max)
 #endif
 		return LWS_RXPOL_PUMP;
 
+	case LRS_ISSUE_HTTP_BODY:
+#if defined(LWS_WITH_HTTP_PROXY)
+		/*
+		 * A proxy's onward leg sends its body only in this state: it
+		 * reads once that has gone, lws_h1_client_request_sent()
+		 */
+		if (wsi->http.proxy_clientside)
+			return lws_io_want_read(wsi, 0) ? LWS_RXPOL_CLOSE :
+							  LWS_RXPOL_ROLE;
+#endif
+		/*
+		 * The server may answer before it has the whole body, eg, to
+		 * refuse it and read no more of it, or send a 1xx, or its tls
+		 * session tickets
+		 */
+		/* fallthru */
 	case LRS_WAITING_SERVER_REPLY:
 		if (!wsi->stream.ah)
 			return LWS_RXPOL_ROLE;

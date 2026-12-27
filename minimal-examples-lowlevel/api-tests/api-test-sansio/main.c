@@ -130,8 +130,7 @@
  * whose protocol is gone.
  *
  * And an h1 client whose server answers while its request body is still
- * going: it reads nothing until the body has gone, and does not ask to hear
- * of what it is not reading meanwhile, then it reads the answer.
+ * going: it reads the answer at once, and closes when that is complete.
  *
  * And a ws client told "100 Continue" ahead of its 101: it waits on for the
  * 101, and is established by it.  And an h1 client given a response with no
@@ -1193,8 +1192,8 @@ static struct {
 	int		pull_owed; /* there is body to pull, the app was told */
 } cli;
 
-/* a POST body of this many 16-byte pieces, which go while post_go is set */
-static int post_pieces, post_go;
+/* a POST body of this many 16-byte pieces, which never goes */
+static int post_pieces;
 
 static int
 callback_client(struct lws *wsi, enum lws_callback_reasons reason,
@@ -1257,20 +1256,6 @@ callback_client(struct lws *wsi, enum lws_callback_reasons reason,
 			lws_client_http_body_pending(wsi, 1);
 			lws_callback_on_writable(wsi);
 		}
-		break;
-
-	case LWS_CALLBACK_CLIENT_HTTP_WRITEABLE:
-		/* a piece of the body a turn, while the test lets it go */
-		if (!post_pieces || !post_go)
-			break;
-		memset(buf + LWS_PRE, 'b', 16);
-		if (lws_write(wsi, buf + LWS_PRE, 16, --post_pieces ?
-			      LWS_WRITE_HTTP : LWS_WRITE_HTTP_FINAL) != 16)
-			return -1;
-		if (post_pieces)
-			lws_callback_on_writable(wsi);
-		else
-			lws_client_http_body_pending(wsi, 0);
 		break;
 
 	/* ws */
@@ -5397,26 +5382,23 @@ client_half(struct lws_context *cx, struct lws_vhost *vh)
 }
 
 /*
- * 30: an h1 client POST whose body goes a piece at a time, and a server that
- * answers before any of it has arrived.  The client reads nothing until its
- * body has gone, so it must not ask to hear of what it is not reading
- * meanwhile: a real poll() would report the answer on every call, a busy
- * loop for as long as the body takes.  Once the body has gone, the answer
- * is read, without anything else waking the connection.
+ * 30: an h1 client POST, and a server that answers before any of its body has
+ * arrived.  A 1xx is dropped.  The answer is read at once, not after the body:
+ * a server that refuses it may read none of it, and both would wait for ever.
+ * Once the answer is complete, nobody needs the body, and the connection
+ * closes.
  */
 static int
 h1_client_early_answer_half(struct lws_context *cx, struct lws_vhost *vh)
 {
-	static const char resp[] =
+	static const char interim[] = "HTTP/1.1 103 Early Hints\r\n\r\n",
+			  resp[] =
 		"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
 		"Content-Length: 10\r\n\r\nsansio ok\n";
 	static struct transport tp;
-	struct lws *wsi;
 
 	post_pieces = 4;
-	post_go = 0;
-	wsi = client_connect(cx, vh, &tp, "/up", "POST", NULL);
-	if (!wsi) {
+	if (!client_connect(cx, vh, &tp, "/up", "POST", NULL)) {
 		lwsl_err("case 30: connect failed\n");
 		return 1;
 	}
@@ -5429,32 +5411,31 @@ h1_client_early_answer_half(struct lws_context *cx, struct lws_vhost *vh)
 		return 1;
 	}
 
-	/* the server answers before any of the body */
-	feed(cx, &tp, resp, sizeof(resp) - 1);
-	if (tp.closed || tp.rx_pos || tp.want_read || cli.completed) {
-		lwsl_err("case 30: closed %d, read %d, reading asked %d, "
-			 "completed %d\n", tp.closed, (int)tp.rx_pos,
-			 tp.want_read, cli.completed);
+	/* a 1xx before any of the body: the client goes on as it was */
+	feed(cx, &tp, interim, sizeof(interim) - 1);
+	if (tp.closed || tp.rx_pos != tp.rx_len || !tp.want_read ||
+	    cli.established || cli.error) {
+		lwsl_err("case 30: 1xx: closed %d, read %d / %d, reading asked "
+			 "%d, established %d\n", tp.closed, (int)tp.rx_pos,
+			 (int)tp.rx_len, tp.want_read, cli.established);
 		return 1;
 	}
 
-	/* the body goes, and then the answer is read */
-	post_go = 1;
-	tp.tx_len = 0;
-	lws_callback_on_writable(wsi);
-	tick(cx);
-	pump(cx, &tp);
-	post_pieces = post_go = 0;
-	if (tp.tx_len != 64 || tp.rx_pos != tp.rx_len || cli.error ||
+	/* the answer, still before any of it: none goes after that */
+	feed(cx, &tp, resp, sizeof(resp) - 1);
+	post_pieces = 0;
+	if (!tp.closed || tp.rx_pos != tp.rx_len || cli.error ||
 	    !cli.completed || cli.rx_len != 10 ||
-	    memcmp(cli.rx, "sansio ok\n", 10)) {
-		lwsl_err("case 30: body %d, read %d / %d, completed %d, rx %d\n",
-			 (int)tp.tx_len, (int)tp.rx_pos, (int)tp.rx_len,
-			 cli.completed, (int)cli.rx_len);
+	    memcmp(cli.rx, "sansio ok\n", 10) || tp.tx_len) {
+		lwsl_err("case 30: closed %d, body %d, read %d / %d, "
+			 "completed %d, rx %d\n", tp.closed, (int)tp.tx_len,
+			 (int)tp.rx_pos, (int)tp.rx_len, cli.completed,
+			 (int)cli.rx_len);
 		return 1;
 	}
-	lwsl_user("case 30: an h1 client answered early reads the answer once "
-		  "its body has gone, not before: PASS\n");
+
+	lwsl_user("case 30: an h1 client answered early reads the answer, and "
+		  "closes: PASS\n");
 
 	return 0;
 }

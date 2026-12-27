@@ -140,7 +140,8 @@ lws_ws_mux_child_pollout(struct lws *w)
 		if (n >= 0) {
 			/* we initiated it: wait for his ack */
 			lws_wsi_event(w, LWS_WSIEV_WS_CLOSE_SENT);
-			lws_set_timeout(w, PENDING_TIMEOUT_CLOSE_ACK, 5);
+			lws_set_timeout(w, PENDING_TIMEOUT_CLOSE_ACK,
+					(int)w->a.context->timeout_secs);
 			lwsl_debug("sent close frame, awaiting ack\n");
 		}
 
@@ -1537,7 +1538,8 @@ rops_handle_POLLOUT_ws(struct lws *wsi)
 		if (n >= 0) {
 			/* we initiated it: wait for his ack */
 			lws_wsi_event(wsi, LWS_WSIEV_WS_CLOSE_SENT);
-			lws_set_timeout(wsi, PENDING_TIMEOUT_CLOSE_ACK, 5);
+			lws_set_timeout(wsi, PENDING_TIMEOUT_CLOSE_ACK,
+					(int)wsi->a.context->timeout_secs);
 			/*
 			 * His ack is all that is left to read, whatever rx
 			 * flow control the app had on: the rx policy stopped

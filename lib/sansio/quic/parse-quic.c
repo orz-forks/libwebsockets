@@ -609,11 +609,16 @@ lws_quic_rx_fin_h3(struct lws *nwsi, struct lws *wsi_child,
 						"stream ended with no response", 0);
 			lws_close_free_wsi(wsi_child, LWS_CLOSE_STATUS_NOSTATUS,
 					   "quic client stream fin");
-		} else if (lws_http_transaction_completed_client(wsi_child))
-			lwsl_info("Transaction completed and wsi closed\n");
-		else {
-			lwsl_wsi_info(wsi_child, "Transaction completed! "
-					         "Closing QUIC stream WSI");
+		} else {
+			/*
+			 * Nonzero is the user asking for the close from
+			 * LWS_CALLBACK_COMPLETED_CLIENT_HTTP, which nothing
+			 * did yet.  Left open, the stream would be a request
+			 * in flight for the connection, which would send PINGs
+			 * for it and never close
+			 */
+			if (lws_http_transaction_completed_client(wsi_child))
+				lwsl_wsi_info(wsi_child, "user wants the close");
 			lws_close_free_wsi(wsi_child, LWS_CLOSE_STATUS_NOSTATUS,
 					   "quic client stream fin");
 		}

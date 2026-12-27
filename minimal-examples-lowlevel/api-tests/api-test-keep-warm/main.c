@@ -48,6 +48,11 @@
  *    connection is kept warm when the stream closes, so the follow-up
  *    should ride it
  *
+ * for h3, a request whose user returns nonzero from
+ * LWS_CALLBACK_COMPLETED_CLIENT_HTTP: that closes its stream, and the
+ * connection still idles out, so a second request after the keep-warm time
+ * opens a new one;
+ *
  * and for cleartext h1, a request without LCCSCF_PIPELINE: the client sends
  * connection: close, the server closes after answering, and a second
  * request inside the keep-warm time necessarily opens a new connection.
@@ -129,6 +134,7 @@ struct xcase {
 	uint8_t		redirect;	/* ask /redir, answered 302 -> /hello */
 	uint8_t		made;		/* connections the client must open */
 	uint8_t		group;		/* the --transport group it belongs to */
+	uint8_t		user_closes;	/* nonzero from the COMPLETED callback */
 };
 
 static const char * const group_names[] = {
@@ -142,20 +148,26 @@ static const char * const group_names[] = {
  */
 #define KW_SHAPES(xp, pfx, made_redir) \
 	{ pfx ": second request inside the keep-warm time rides the connection", \
-	  xp, 2, { 0, INSIDE_MS }, { 0, 1 }, 0, 0, 1, xp }, \
+	  xp, 2, { 0, INSIDE_MS }, { 0, 1 }, 0, 0, 1, xp, 0 }, \
 	{ pfx ": second request after the keep-warm time opens a new connection", \
-	  xp, 2, { 0, OUTSIDE_MS }, { 0, 0 }, 0, 0, 2, xp }, \
+	  xp, 2, { 0, OUTSIDE_MS }, { 0, 0 }, 0, 0, 2, xp, 0 }, \
 	{ pfx ": three requests inside the keep-warm time all ride one connection", \
-	  xp, 3, { 0, INSIDE_MS, INSIDE_MS }, { 0, 1, 1 }, 0, 0, 1, xp }, \
+	  xp, 3, { 0, INSIDE_MS, INSIDE_MS }, { 0, 1, 1 }, 0, 0, 1, xp, 0 }, \
 	{ pfx ": second request rides, third after the keep-warm time opens a new one", \
-	  xp, 3, { 0, INSIDE_MS, OUTSIDE_MS }, { 0, 1, 0 }, 0, 0, 2, xp }, \
+	  xp, 3, { 0, INSIDE_MS, OUTSIDE_MS }, { 0, 1, 0 }, 0, 0, 2, xp, 0 }, \
 	{ pfx ": 302 to the same origin, followed on the same wsi", \
-	  xp, 1, { 0 }, { 0 }, 0, 1, made_redir, xp }
+	  xp, 1, { 0 }, { 0 }, 0, 1, made_redir, xp, 0 }
+
+/* and one more for h3 */
+#define KW_SHAPES_H3(xp, pfx) \
+	KW_SHAPES(xp, pfx, 1), \
+	{ pfx ": the user closes a completed request, its connection idles out", \
+	  xp, 2, { 0, OUTSIDE_MS }, { 0, 0 }, 0, 0, 2, xp, 1 }
 
 static const struct xcase cases[] = {
 	KW_SHAPES(XP_H1, "h1", 2),
 	{ "h1: without LCCSCF_PIPELINE the second request opens a new connection",
-	  XP_H1, 2, { 0, INSIDE_MS }, { 0, 0 }, 1, 0, 2, XP_H1 },
+	  XP_H1, 2, { 0, INSIDE_MS }, { 0, 0 }, 1, 0, 2, XP_H1, 0 },
 #if defined(LWS_WITH_TLS)
 	KW_SHAPES(XP_H1_TLS, "h1 tls", 2),
 #endif
@@ -166,7 +178,7 @@ static const struct xcase cases[] = {
 #endif
 #endif
 #if defined(LWS_ROLE_H3)
-	KW_SHAPES(XP_H3, "h3", 1),
+	KW_SHAPES_H3(XP_H3, "h3"),
 	/*
 	 * A response from the tls vhost teaches the client the vhost's h3
 	 * alt-svc and caches its tcp alpn: the cases on its port are meant to
@@ -179,8 +191,8 @@ static const struct xcase cases[] = {
 #else
 	  XP_H1_TLS,
 #endif
-	  1, { 0 }, { 0 }, 0, 0, 1, XP_H3_ALT },
-	KW_SHAPES(XP_H3_ALT, "h3 on the tls vhost port", 1),
+	  1, { 0 }, { 0 }, 0, 0, 1, XP_H3_ALT, 0 },
+	KW_SHAPES_H3(XP_H3_ALT, "h3 on the tls vhost port"),
 #endif
 };
 
@@ -721,6 +733,8 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 		else
 			lws_sul_schedule(context, 0, &sul_poll, poll_cb,
 					 50 * LWS_US_PER_MS);
+		if (cases[cur].user_closes)
+			return -1;
 		break;
 
 	case LWS_CALLBACK_CLOSED_CLIENT_HTTP:

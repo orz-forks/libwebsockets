@@ -3117,6 +3117,19 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 			break;
 		}
 
+		/*
+		 * RFC 8441 3: only a client we told that it may use :protocol
+		 * does.  From any other it's not a pseudo-header we know, and
+		 * makes the request malformed (RFC 9113 8.3).
+		 */
+		if (lws_hdr_extant(h2n->swsi, WSI_TOKEN_COLON_PROTOCOL) &&
+		    !wsi->a.vhost->h2.set.s[H2SET_ENABLE_CONNECT_PROTOCOL]) {
+			if (lws_h2_rst_stream(h2n->swsi, H2_ERR_PROTOCOL_ERROR,
+					      ":protocol we did not offer"))
+				return 1;
+			break;
+		}
+
 		if (!lws_http_mux_method_valid(h2n->swsi, p)) {
 			if (lws_h2_rst_stream(h2n->swsi, H2_ERR_PROTOCOL_ERROR,
 					      ":method is not a token"))

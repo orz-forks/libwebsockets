@@ -20,7 +20,7 @@ if (requirements)
 
 	add_executable(${SAMP} ${SRCS})
 
-	lws_get_free_ports(PORT_HTTP_SERVER_METHODS 4)
+	lws_get_free_ports(PORT_HTTP_SERVER_METHODS 5)
 
 	add_test(NAME api-test-http-server-methods
 		 COMMAND lws-api-test-http-server-methods -p ${PORT_HTTP_SERVER_METHODS})

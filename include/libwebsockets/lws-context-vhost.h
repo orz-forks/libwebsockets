@@ -1583,6 +1583,17 @@ struct lws_context_creation_info {
 	 *
 	 * A plain CONNECT is not one the app gets with either: it needs a mount. */
 
+	uint8_t				no_extended_connect;
+	/**< VHOST: if a server's h2 and h3 connections can carry ws, and h3 also
+	 * WebTransport.  A client asks for either with an extended CONNECT
+	 * (RFC 8441, RFC 9220), if the server's SETTINGS say it may.
+	 *
+	 * 0, the default: they say so, and it is taken.  An app does not hear of
+	 * these in LWS_CALLBACK_HTTP_CONFIRM_UPGRADE, only h1 upgrades have that.
+	 *
+	 * 1: they don't, so a client makes an h1 connection for its ws.  One
+	 * that asks anyway has its stream reset. */
+
 	uint8_t				ss_proxy_tcp_allow_remote;
 	/**< CONTEXT: 0 (the default), or 1 to let an SS proxy listening on
 	 * tcp (lws_ss_proxy_create() with a port) bind to an address that is

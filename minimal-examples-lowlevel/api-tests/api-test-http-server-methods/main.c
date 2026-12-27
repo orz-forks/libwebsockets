@@ -6,7 +6,8 @@
  *
  * Which methods a server's app gets, over h1 and h2, with
  * .server_any_http_method on the vhost and without, and if
- * lws_http_request_has_body() is right about their bodies.
+ * lws_http_request_has_body() is right about their bodies.  And that with
+ * .no_extended_connect, h2 does not offer the extended CONNECT, nor take it.
  *
  * The app answers with what it was given.  The client is a raw one, that sends
  * the bytes of each request itself.
@@ -23,9 +24,12 @@ struct leg {
 
 	const char	*method;
 	const char	*path;		/* NULL: neither :path nor :scheme */
+	const char	*protocol;	/* for an extended CONNECT */
 	const char	*data;		/* NULL: HEADERS has END_STREAM */
 
 	const char	*expect;	/* has to come from the server */
+	const char	*without;	/* and before that, this must not */
+	uint8_t		no_ext;		/* .no_extended_connect */
 	uint8_t		any;
 	uint8_t		app;		/* how many requests the app gets */
 	uint8_t		split;		/* send it byte by byte */
@@ -105,6 +109,18 @@ static const struct leg legs[] = {
 	  .expect = "GET /a body 1 4", .any = 1, .app = 1 },
 	{ .method = "a/b", .path = "/a",	.expect = "[RST 1]", .any = 1 },
 	{ .method = "CONNECT",			.expect = "405", .any = 1 },
+
+	/* h2: the extended CONNECT */
+
+	{ .method = "CONNECT", .path = "/a", .protocol = "websocket",
+	  .expect = "[OFFERED 1]" },
+	{ .method = "CONNECT", .path = "/a", .protocol = "websocket",
+	  .expect = "[RST 1]", .without = "[OFFERED", .no_ext = 1 },
+	{ .method = "CONNECT", .path = "/a", .protocol = "foo",
+	  .expect = "[RST 1]", .without = "[OFFERED", .no_ext = 1 },
+	{ .method = "GET", .path = "/a",
+	  .expect = "GET /a body 0 0", .without = "[OFFERED", .no_ext = 1,
+	  .app = 1 },
 };
 
 struct app_pss {
@@ -246,27 +262,39 @@ compose(const struct leg *l)
 		block[n++] = 0x86; /* :scheme http */
 		n += hpack_literal(block + n, 4 /* :path */, l->path);
 	}
+	if (l->protocol) {
+		block[n++] = 0; /* a literal name too */
+		block[n++] = 9;
+		memcpy(block + n, ":protocol", 9);
+		n += 8;
+		/* leaves the name's last byte as it is */
+		n += hpack_literal(block + n, block[n], l->protocol);
+	}
 	n += hpack_literal(block + n, 1 /* :authority */, "x");
 	h2_frame(1 /* HEADERS */,
-		 (uint8_t)(4 /* END_HEADERS */ | (l->path && !l->data)),
+		 (uint8_t)(4 /* END_HEADERS */ |
+			   (l->path && !l->data && !l->protocol)),
 		 block, n);
 	if (l->data)
 		h2_frame(0 /* DATA */, 1 /* END_STREAM */,
 			 (const uint8_t *)l->data, strlen(l->data));
 }
 
-/* is it in what came?  For h2, the DATA counts, and how the stream ended */
+/*
+ * Is it in what came?  For h2, the DATA counts, how the stream ended, and the
+ * SETTINGS' offer of the extended CONNECT.
+ */
 static int
-came(const struct leg *l)
+came(const struct leg *l, const char *what)
 {
 	char text[sizeof(rx) + 1], *t = text;
-	size_t pos = 0, n;
+	size_t pos = 0, n, m;
 
 	if (l->h1) {
 		memcpy(text, rx, rx_len);
 		text[rx_len] = '\0';
 
-		return !!strstr(text, l->expect);
+		return !!strstr(text, what);
 	}
 
 	*t = '\0';
@@ -279,6 +307,11 @@ came(const struct leg *l)
 			t += n;
 			*t = '\0';
 		}
+		if (rx[pos + 3] == 4)
+			for (m = pos + 9; m + 6 <= pos + 9 + n; m += 6)
+				if (rx[m + 1] == 8)
+					t += lws_snprintf(t, 16, "[OFFERED %u]",
+							  rx[m + 5]);
 		if (rx[pos + 3] == 3 || rx[pos + 3] == 7)
 			t += lws_snprintf(t, 16, "[%s %u]",
 					  rx[pos + 3] == 3 ? "RST" : "GOAWAY",
@@ -286,7 +319,7 @@ came(const struct leg *l)
 		pos += 9 + n;
 	}
 
-	return !!strstr(text, l->expect);
+	return !!strstr(text, what);
 }
 
 static void
@@ -297,8 +330,9 @@ leg_done(int fail)
 	lwsl_user("leg %d: %s: %s, any %d\n", cur, fail ? "FAIL" : "PASS",
 		  l->h1 ? "h1" : "h2", l->any);
 	if (fail) {
-		lwsl_err("%s: want '%s' and the app hearing %d, it did %u\n",
-			 __func__, l->expect, l->app, heard);
+		lwsl_err("%s: want '%s' without '%s' and the app hearing %d, "
+			 "it did %u\n", __func__, l->expect,
+			 l->without ? l->without : "", l->app, heard);
 		lwsl_hexdump_err(rx, rx_len);
 		failures++;
 	}
@@ -348,10 +382,10 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 			return -1;
 		memcpy(rx + rx_len, in, len);
 		rx_len += len;
-		if (!came(l))
+		if (!came(l, l->expect))
 			break;
 		cwsi = NULL;
-		leg_done(heard != l->app);
+		leg_done(heard != l->app || (l->without && came(l, l->without)));
 		return -1;
 
 	default:
@@ -395,7 +429,8 @@ next_leg(lws_sorted_usec_list_t *sul)
 	i.vhost = lws_get_vhost_by_name(context, "cli");
 	i.address = server_addr;
 	i.host = server_addr;
-	i.port = port + (legs[cur].h1 ? 0 : 2) + legs[cur].any;
+	i.port = port + (legs[cur].h1 ? 0 : 2) + legs[cur].any +
+		 (legs[cur].no_ext ? 2 : 0);
 	i.method = "RAW";
 	i.local_protocol_name = "peer";
 
@@ -411,7 +446,8 @@ sigint_handler(int sig)
 
 int main(int argc, const char **argv)
 {
-	static const char * const names[] = { "h1", "h1-any", "h2", "h2-any" };
+	static const char * const names[] = { "h1", "h1-any", "h2", "h2-any",
+						"h2-no-ext" };
 	struct lws_context_creation_info info;
 	const char *p;
 	int n = 0;
@@ -445,12 +481,12 @@ int main(int argc, const char **argv)
 	}
 
 	info.protocols = protocols_srv;
-	/* h1, h1 any, h2, h2 any */
-	for (n = 0; n < 4; n++) {
+	for (n = 0; n < (int)LWS_ARRAY_SIZE(names); n++) {
 		info.port = port + n;
 		info.vhost_name = names[n];
 		info.server_any_http_method = (uint8_t)(n & 1);
-		if (n & 2)
+		info.no_extended_connect = n == 4;
+		if (n >= 2)
 			info.options |= LWS_SERVER_OPTION_H2_PRIOR_KNOWLEDGE;
 		if (!lws_create_vhost(context, &info)) {
 			lwsl_err("Failed to create server vhost\n");

@@ -736,6 +736,10 @@ rops_init_vhost_h2(struct lws_vhost *vh,
 				vh->h2.set.s[n] = info->http2_settings[n];
 	}
 
+	/* h3 goes by this one too */
+	if (info->no_extended_connect)
+		vh->h2.set.s[H2SET_ENABLE_CONNECT_PROTOCOL] = 0;
+
 	return 0;
 }
 

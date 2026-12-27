@@ -3173,6 +3173,21 @@ lws_h3_rx_stream_data(struct lws *wsi, const uint8_t *buf, size_t len)
 						}
 
 						/*
+						 * RFC 9220 3: only a client we told
+						 * that it may use :protocol does.
+						 * From any other it makes the request
+						 * malformed, and as on h2 only its
+						 * stream goes.
+						 */
+						if (wsi->h3.seen_pseudo_protocol &&
+						    !nwsi->a.vhost->h2.set.s[H2SET_ENABLE_CONNECT_PROTOCOL]) {
+							lwsl_wsi_notice(wsi, "H3 MESSAGE_ERROR: :protocol we did not offer");
+							if (wsi->quic.qs)
+								wsi->quic.qs->close_app_err = LWS_H3_MESSAGE_ERROR;
+							return 1;
+						}
+
+						/*
 						 * Server code asks for the Host it
 						 * would have had on h1: give it the
 						 * :authority, once the block is done

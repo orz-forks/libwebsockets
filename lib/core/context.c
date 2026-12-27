@@ -3378,7 +3378,7 @@ next_l:
 						     "sul (list %d) cb %p",
 						     n, m, sul->cb);
 
-					lws_dll2_remove(&sul->list);
+					__lws_sul_remove(sul);
 					sul->us = 0;
 				}
 		}

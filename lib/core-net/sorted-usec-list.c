@@ -70,6 +70,129 @@ __lws_sul_insert(lws_dll2_owner_t *own, lws_sorted_usec_list_t *sul)
 	return 0;
 }
 
+/*
+ * The index of a pt's sul list: a treap of the suls on it, in the same order.
+ * The priorities that keep it balanced are a hash of the sul's address, so
+ * there is nothing to store or to seed.
+ */
+
+static uint64_t
+sul_idx_prio(const lws_sorted_usec_list_t *sul)
+{
+	uint64_t h = (uint64_t)(uintptr_t)sul;
+
+	h ^= h >> 33;
+	h *= 0xff51afd7ed558ccdull;
+	h ^= h >> 33;
+	h *= 0xc4ceb9fe1a85ec53ull;
+
+	return h ^ (h >> 33);
+}
+
+/* whatever pointed to sul points to to, which may be NULL */
+
+static void
+sul_idx_relink(struct lws_pt_sul_owner *pso, lws_sorted_usec_list_t *sul,
+	       lws_sorted_usec_list_t *to)
+{
+	lws_sorted_usec_list_t *up = sul->idx_up;
+
+	if (!up)
+		pso->idx_root = to;
+	else
+		if (up->idx_earlier == sul)
+			up->idx_earlier = to;
+		else
+			up->idx_later = to;
+
+	if (to)
+		to->idx_up = up;
+}
+
+/* sul changes places with the one above it, the order stays */
+
+static void
+sul_idx_raise(struct lws_pt_sul_owner *pso, lws_sorted_usec_list_t *sul)
+{
+	lws_sorted_usec_list_t *up = sul->idx_up, *mid;
+
+	sul_idx_relink(pso, up, sul);
+
+	if (up->idx_earlier == sul) {
+		mid = sul->idx_later;
+		up->idx_earlier = mid;
+		sul->idx_later = up;
+	} else {
+		mid = sul->idx_earlier;
+		up->idx_later = mid;
+		sul->idx_earlier = up;
+	}
+
+	if (mid)
+		mid->idx_up = up;
+	up->idx_up = sul;
+}
+
+/*
+ * The only way on to a pt's sul list: sul goes before the first one that is
+ * not earlier.  The caller holds the pt lock, sul is on no list.
+ */
+
+static void
+sul_idx_insert(struct lws_pt_sul_owner *pso, lws_sorted_usec_list_t *sul)
+{
+	lws_sorted_usec_list_t *up = NULL, *next = NULL, **link = &pso->idx_root;
+
+	while (*link) {
+		up = *link;
+		/* taken off the list, but not with __lws_sul_remove()? */
+		assert(lws_dll2_owner(&up->list) == &pso->owner);
+
+		if (up->us >= sul->us) {
+			next = up;
+			link = &up->idx_earlier;
+		} else
+			link = &up->idx_later;
+	}
+
+	*link = sul;
+	sul->idx_up = up;
+	sul->idx_earlier = sul->idx_later = NULL;
+
+	while (sul->idx_up && sul_idx_prio(sul->idx_up) < sul_idx_prio(sul))
+		sul_idx_raise(pso, sul);
+
+	if (next)
+		lws_dll2_add_before(&sul->list, &next->list);
+	else
+		lws_dll2_add_tail(&sul->list, &pso->owner);
+}
+
+/*
+ * ... and the only way off it.  Does nothing if the sul is not scheduled.
+ */
+
+void
+__lws_sul_remove(lws_sorted_usec_list_t *sul)
+{
+	struct lws_pt_sul_owner *pso;
+	lws_sorted_usec_list_t *e, *l;
+
+	if (!lws_dll2_owner(&sul->list))
+		return;
+
+	pso = lws_container_of(lws_dll2_owner(&sul->list),
+			       struct lws_pt_sul_owner, owner);
+
+	while ((e = sul->idx_earlier) && (l = sul->idx_later))
+		sul_idx_raise(pso, sul_idx_prio(e) > sul_idx_prio(l) ? e : l);
+
+	sul_idx_relink(pso, sul, sul->idx_earlier ? sul->idx_earlier :
+						    sul->idx_later);
+
+	lws_dll2_remove(&sul->list);
+}
+
 #if LWS_MAX_SMP > 1
 /*
  * The pt whose sul list this is.  Every list a sul is scheduled on is one of a
@@ -103,7 +226,7 @@ lws_sul_cancel(lws_sorted_usec_list_t *sul)
 
 		lws_pt_lock(pt, __func__);
 		if (lws_dll2_owner(&sul->list) == own) {
-			lws_dll2_remove(&sul->list);
+			__lws_sul_remove(sul);
 			sul->us = 0;
 			lws_pt_unlock(pt);
 
@@ -112,7 +235,7 @@ lws_sul_cancel(lws_sorted_usec_list_t *sul)
 		lws_pt_unlock(pt);
 	}
 #else
-	lws_dll2_remove(&sul->list);
+	__lws_sul_remove(sul);
 #endif
 
 	/* we are clearing the timeout and leaving ourselves detached */
@@ -154,7 +277,10 @@ __lws_sul_insert_pt(struct lws_context_per_thread *pt, int idx,
 		lws_sul_cancel(sul);
 #endif
 
-	__lws_sul_insert(&pt->pt_sul_owner[idx].owner, sul);
+	assert(sul->cb);
+
+	__lws_sul_remove(sul);
+	sul_idx_insert(&pt->pt_sul_owner[idx], sul);
 
 	/*
 	 * If this became the earliest deadline on the pt, an IO that wants

@@ -537,7 +537,7 @@ int __lws_header_table_detach(struct lws *wsi, int autoservice)
 	if (wsi->pending_timeout == PENDING_TIMEOUT_HOLDING_AH &&
 	    !wsi->close_decided) {
 		/* by hand: __lws_set_timeout() has no "no timeout" form */
-		lws_dll2_remove(&wsi->sul_timeout.list);
+		__lws_sul_remove(&wsi->sul_timeout);
 		wsi->pending_timeout = NO_PENDING_TIMEOUT;
 	}
 

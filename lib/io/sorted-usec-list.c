@@ -100,7 +100,7 @@ __lws_sul_service_ripe(lws_dll2_owner_t *own, int own_len, lws_usec_t usnow)
 
 		/* his moment has come... remove him from his owning list */
 
-		lws_dll2_remove(&hit->list);
+		__lws_sul_remove(hit);
 		hit->us = 0;
 
 		if (!hit->cb) {

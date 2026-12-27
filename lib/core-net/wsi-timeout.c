@@ -276,7 +276,7 @@ lws_set_timeout(struct lws *wsi, enum pending_timeout reason, int secs)
 	 * not find a deadline that no longer exists, and arm it again
 	 */
 	lws_pt_lock(pt, __func__);
-	lws_dll2_remove(&wsi->sul_timeout.list);
+	__lws_sul_remove(&wsi->sul_timeout);
 	if (!secs)
 		wsi->pending_timeout = NO_PENDING_TIMEOUT;
 	lws_pt_unlock(pt);
@@ -334,7 +334,7 @@ lws_set_timeout_us(struct lws *wsi, enum pending_timeout reason, lws_usec_t us)
 
 	/* with none armed in its place, it waits on nothing, as above */
 	lws_pt_lock(pt, __func__);
-	lws_dll2_remove(&wsi->sul_timeout.list);
+	__lws_sul_remove(&wsi->sul_timeout);
 	if (!us)
 		wsi->pending_timeout = NO_PENDING_TIMEOUT;
 	lws_pt_unlock(pt);

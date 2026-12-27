@@ -173,6 +173,11 @@ typedef struct lws_sorted_usec_list {
 	lws_usec_t	us;
 	sul_cb_t	cb;
 	uint32_t	latency_us;	/* us it may safely be delayed */
+
+	/* lws's index of the list: only meaningful while on one of lws's */
+	struct lws_sorted_usec_list *idx_up;
+	struct lws_sorted_usec_list *idx_earlier;
+	struct lws_sorted_usec_list *idx_later;
 } lws_sorted_usec_list_t;
 
 /*
@@ -227,7 +232,9 @@ lws_sul2_schedule(struct lws_context *context, int tsi, int flags,
  * any lws lock, a thread holding one service thread's lock must also hold the
  * context lock to cancel a sul on another's list.  The sul must have been
  * scheduled by the lws_sul_schedule() family: a sul you put on a list of your
- * own with __lws_sul_insert() is removed with lws_dll2_remove() instead.
+ * own with __lws_sul_insert() is removed with lws_dll2_remove() instead.  And
+ * the other way around, a scheduled sul must not be taken off its list with
+ * lws_dll2_remove(), which leaves it in the list's index.
  */
 LWS_VISIBLE LWS_EXTERN void
 lws_sul_cancel(lws_sorted_usec_list_t *sul);

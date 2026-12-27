@@ -452,11 +452,16 @@ lws_aysnc_dns_completed(struct lws *wsi, void *sa, size_t salen,
  * One of a pt's sul lists.  Knowing the pt from the list a sul is on lets
  * lws_sul_cancel(), which is only given the sul, find the pt whose lock
  * covers that list
+ *
+ * The list is in order of time.  With thousands of connections, each setting
+ * several timeouts, walking it to find the place of a new sul would take most
+ * of the cpu, so the same suls are also in a balanced tree that finds it.
  */
 
 struct lws_pt_sul_owner {
 	lws_dll2_owner_t		owner;
 	struct lws_context_per_thread	*pt;
+	lws_sorted_usec_list_t		*idx_root;
 };
 
 struct lws_context_per_thread {
@@ -1858,6 +1863,13 @@ lws_wsi_mux_queue_deadline(struct lws *nwsi);
 void
 __lws_sul_insert_pt(struct lws_context_per_thread *pt, int idx,
 		    lws_sorted_usec_list_t *sul);
+
+/*
+ * Take sul off the pt's timer list it is on, if any, already holding the pt
+ * lock, where lws_sul_cancel() takes it.  Its us stays as it is.
+ */
+void
+__lws_sul_remove(lws_sorted_usec_list_t *sul);
 
 /* addresses as data (core-net/address.c) */
 void

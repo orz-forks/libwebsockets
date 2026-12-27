@@ -1283,6 +1283,12 @@ lws_close_reason(struct lws *wsi, enum lws_close_status status,
 	/* lws or the app is closing it, eg, the peer broke the protocol */
 	lws_wsi_close_cause_set(wsi, "closing with ws status", (int)status);
 
+	wsi->ws->close_no_status = status == LWS_CLOSE_STATUS_NO_STATUS;
+	if (wsi->ws->close_no_status) {
+		wsi->ws->close_in_ping_buffer_len = 0;
+		return;
+	}
+
 	*p++ = (uint8_t)((((int)status) >> 8) & 0xff);
 	*p++ = (uint8_t)(((int)status) & 0xff);
 
@@ -1807,7 +1813,7 @@ rops_close_via_role_protocol_ws(struct lws *wsi, enum lws_close_status reason)
 
 	/* if no prepared close reason, use 1000 and no aux data */
 
-	if (!wsi->ws->close_in_ping_buffer_len) {
+	if (!wsi->ws->close_in_ping_buffer_len && !wsi->ws->close_no_status) {
 		if (reason == LWS_CLOSE_STATUS_NOSTATUS)
 			reason = LWS_CLOSE_STATUS_NORMAL;
 		wsi->ws->close_in_ping_buffer_len = 2;

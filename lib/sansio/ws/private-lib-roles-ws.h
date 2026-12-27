@@ -137,6 +137,7 @@ struct _lws_websocket_related {
 	unsigned int stashed_write_pending:1;
 	unsigned int send_check_ping:1;
 	unsigned int first_fragment:1;
+	unsigned int close_no_status:1; /* the close we send is empty */
 #if !defined(LWS_WITHOUT_EXTENSIONS)
 	unsigned int extension_data_pending:1;
 	unsigned int rx_draining_ext:1;

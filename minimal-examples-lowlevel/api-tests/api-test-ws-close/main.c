@@ -116,7 +116,7 @@ struct leg {
 	const char	*alpn;
 	uint8_t		h2;
 	uint8_t		server_initiates;
-	uint8_t		default_reason;	/* close without lws_close_reason() */
+	uint8_t		default_reason;	/* enum reason */
 	uint8_t		pmd_mid_drain;	/* server closes on a compressed
 					 * message it is partway through */
 	uint8_t		stall;		/* enum stall: the client stops
@@ -127,6 +127,12 @@ struct leg {
 					 * without a close handshake */
 	uint8_t		fallback;	/* the client's QUIC datagrams are
 					 * lost, so it falls back to h2 */
+};
+
+enum reason {
+	REASON_GIVEN,
+	REASON_DEFAULT,		/* close without lws_close_reason() */
+	REASON_NO_STATUS,	/* an empty Close frame */
 };
 
 enum stall {
@@ -168,6 +174,10 @@ static const struct leg legs[] = {
 	{ "h1, server-initiated, default reason", "cli",  "http/1.1", 0, 1, 1, 0, 0, 0, 0, 0 },
 	{ "h2, client-initiated, default reason", "cli",  "h2",       1, 0, 1, 0, 0, 0, 0, 0 },
 	{ "h2, server-initiated, default reason", "cli",  "h2",       1, 1, 1, 0, 0, 0, 0, 0 },
+	{ "h1, client-initiated, no status",	"cli",	   "http/1.1", 0, 0, REASON_NO_STATUS, 0, 0, 0, 0, 0 },
+	{ "h1, server-initiated, no status",	"cli",	   "http/1.1", 0, 1, REASON_NO_STATUS, 0, 0, 0, 0, 0 },
+	{ "h2, client-initiated, no status",	"cli",	   "h2",       1, 0, REASON_NO_STATUS, 0, 0, 0, 0, 0 },
+	{ "h2, server-initiated, no status",	"cli",	   "h2",       1, 1, REASON_NO_STATUS, 0, 0, 0, 0, 0 },
 #if defined(LWS_ROLE_H3)
 	/* ws over h3, RFC 9220: extended CONNECT on an h3 stream */
 	{ "h3, client-initiated",		"cli",	   "h3",       1, 0, 0, 0, 0, 0, 0, 0 },
@@ -405,13 +415,30 @@ check_encap(struct lws *wsi)
 	return 0;
 }
 
+/* what the leg wants the close to say, REASON_DEFAULT is not to say anything */
+static void
+give_reason(struct lws *wsi, enum lws_close_status code, const char *reason)
+{
+	switch (legs[cur].default_reason) {
+	case REASON_GIVEN:
+		lws_close_reason(wsi, code, (unsigned char *)reason,
+				 strlen(reason));
+		break;
+	case REASON_NO_STATUS:
+		lws_close_reason(wsi, LWS_CLOSE_STATUS_NO_STATUS, NULL, 0);
+		break;
+	}
+}
+
 /* is it the close that was started, with this code and reason? */
 static int
 close_matches(void *in, size_t len, int code, const char *reason)
 {
 	const uint8_t *p = (const uint8_t *)in;
 
-	if (legs[cur].default_reason) {
+	if (legs[cur].default_reason == REASON_NO_STATUS)
+		return !len;
+	if (legs[cur].default_reason == REASON_DEFAULT) {
 		code = LWS_CLOSE_STATUS_NORMAL;
 		reason = "";
 	}
@@ -770,10 +797,7 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 		 * with no prepared reason, lws must still send a Close frame
 		 * and the peer must see 1000 with no reason text
 		 */
-		if (!legs[cur].default_reason)
-			lws_close_reason(wsi, SRV_CODE,
-					 (unsigned char *)SRV_REASON,
-					 strlen(SRV_REASON));
+		give_reason(wsi, SRV_CODE, SRV_REASON);
 		return -1;
 
 	case LWS_CALLBACK_WS_PEER_INITIATED_CLOSE:
@@ -881,10 +905,7 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 			break;
 		sent_close = 1;
 		lwsl_user("%s: client: initiating close\n", __func__);
-		if (!legs[cur].default_reason)
-			lws_close_reason(wsi, CLI_CODE,
-					 (unsigned char *)CLI_REASON,
-					 strlen(CLI_REASON));
+		give_reason(wsi, CLI_CODE, CLI_REASON);
 		return -1;
 
 	case LWS_CALLBACK_WS_PEER_INITIATED_CLOSE:

@@ -580,6 +580,13 @@ lws_h2_client_transport_up(struct lws *wsi, const lws_sockaddr46 *peer)
 {
 	lwsl_wsi_info(wsi, "doing h2 hello path");
 
+	if (wsi->a.vhost->client_h1_parallel) {
+		/* it was put aside if others to its endpoint are h1 */
+		lws_vhost_lock(wsi->a.vhost);
+		lws_client_conn_offer(wsi);
+		lws_vhost_unlock(wsi->a.vhost);
+	}
+
 	if (lws_h2_issue_preface(wsi)) {
 		lwsl_wsi_info(wsi, "error sending h2 preface");
 

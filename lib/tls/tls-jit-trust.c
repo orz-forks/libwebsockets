@@ -605,6 +605,7 @@ lws_vhost_wsi_listed(struct lws_vhost *vh)
 	if (vh->count_bound_wsi ||
 #if defined(LWS_WITH_CLIENT)
 	    !lws_dll2_is_empty(&vh->dll_cli_active_conns_owner) ||
+	    !lws_dll2_is_empty(&vh->dll_cli_busy_conns_owner) ||
 #endif
 	    !lws_dll2_is_empty(&vh->vh_awaiting_socket_owner))
 		return 1;

@@ -57,7 +57,9 @@ does not end, eg, an event stream, does for ever.  If the vhost was created with
 `info.client_h1_parallel`, a request that finds every connection to the endpoint
 busy makes its own instead, and is an "active client connection" like the first.
 There is no limit on how many.  Later requests go on the ones that became idle,
-and those not used again close after their `keep_warm_secs`.
+and those not used again close after their `keep_warm_secs`.  There can be
+thousands, so the ones a request found busy move to a list of their own, and come
+back when their response is complete: the next request does not look at them.
 
 A tls connection does not know if it will be h1 until alpn, and if it is h2
 everybody can share it.  So the first one to an endpoint is still waited for: if

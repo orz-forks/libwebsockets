@@ -25,11 +25,13 @@
 
 #define QUIET_MS		300
 #define MAX_REQ			8
+#define ROUND			3
 
 enum {
 	AT_ONCE,	/* start all requests back to back */
 	IN_COMPLETED,	/* each from the last one's COMPLETED callback */
-	AFTER_COMPLETED	/* each from the event loop after that */
+	AFTER_COMPLETED,	/* each from the event loop after that */
+	IN_ROUNDS	/* ROUND at once, the next ones when all are answered */
 };
 
 struct leg {
@@ -55,6 +57,8 @@ static const struct leg legs[] = {
 	  { "/ok", "/ok", "/ok", "/ok" }, 1, IN_COMPLETED, 4, 1, 0 },
 	{ "parallel: but not on one that ends then",
 	  { "/ok", "/last", "/ok", "/ok" }, 1, IN_COMPLETED, 4, 2, 0 },
+	{ "parallel: all that were busy are used again",
+	  { "/ok", "/ok", "/ok", "/ok", "/ok", "/ok" }, 1, IN_ROUNDS, 6, 3, 0 },
 	{ "parallel: a server that keeps no connection",
 	  { "/1.0", "/1.0", "/1.0", "/1.0" }, 1, AT_ONCE, 0, 4, 0 },
 	{ "parallel: no connection can be made",
@@ -78,7 +82,8 @@ static struct req reqs[MAX_REQ];
 static struct lws_context *context;
 static struct lws_vhost *vh_cli;
 static lws_sorted_usec_list_t sul_next, sul_quiet, sul_start;
-static int result, cur = -1, failures, port = 7681, accepted, started;
+static int result, cur = -1, failures, port = 7681, accepted, started,
+	   completed;
 static const char *server_addr = "127.0.0.1";
 
 static const char * const resp_hold =
@@ -203,6 +208,15 @@ start_req(lws_sorted_usec_list_t *sul)
 		r->failed = 1;
 }
 
+static void
+start_round(lws_sorted_usec_list_t *sul)
+{
+	int n;
+
+	for (n = 0; n < ROUND; n++)
+		start_req(NULL);
+}
+
 static int
 callback_cli(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 	     void *in, size_t len)
@@ -229,6 +243,8 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 			start_req(NULL);
 		if (legs[cur].start == AFTER_COMPLETED)
 			lws_sul_schedule(context, 0, &sul_start, start_req, 1);
+		if (legs[cur].start == IN_ROUNDS && !(++completed % ROUND))
+			lws_sul_schedule(context, 0, &sul_start, start_round, 1);
 		break;
 
 	case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
@@ -280,7 +296,7 @@ next_leg(lws_sorted_usec_list_t *sul)
 	}
 
 	memset(reqs, 0, sizeof(reqs));
-	accepted = started = 0;
+	accepted = started = completed = 0;
 
 	memset(&info, 0, sizeof(info));
 	info.port = CONTEXT_PORT_NO_LISTEN;
@@ -296,6 +312,11 @@ next_leg(lws_sorted_usec_list_t *sul)
 
 	lws_sul_schedule(context, 0, &sul_quiet, leg_quiet,
 			 QUIET_MS * LWS_US_PER_MS);
+
+	if (legs[cur].start == IN_ROUNDS) {
+		start_round(NULL);
+		return;
+	}
 
 	do
 		start_req(NULL);

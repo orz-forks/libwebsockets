@@ -972,6 +972,11 @@ lws_http_transaction_completed_client(struct lws *wsi)
 
 	/* what he requests from there can go on this connection */
 	wsi->client_txn_completing = !cut;
+	if (!cut && wsi->a.vhost->client_h1_parallel) {
+		lws_vhost_lock(wsi->a.vhost);
+		lws_client_conn_offer(wsi);
+		lws_vhost_unlock(wsi->a.vhost);
+	}
 	n = user_callback_handle_rxflow(wsi->a.protocol->callback, wsi,
 					LWS_CALLBACK_COMPLETED_CLIENT_HTTP,
 					wsi->user_space, NULL, 0);

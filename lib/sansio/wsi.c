@@ -2006,16 +2006,9 @@ idle:
 
 		if (wsi->a.vhost->client_h1_parallel &&
 		    !lws_dll2_is_detached(&wsi->dll_cli_active_conns)) {
-			/*
-			 * There may be many idle ones, and the first is taken:
-			 * the last used is the one least likely to be closed by
-			 * the server just then
-			 */
 			if (take_vh_lock)
 				lws_vhost_lock(wsi->a.vhost);
-			lws_dll2_remove(&wsi->dll_cli_active_conns);
-			lws_dll2_add_head(&wsi->dll_cli_active_conns,
-				&wsi->a.vhost->dll_cli_active_conns_owner);
+			lws_client_conn_offer(wsi);
 			if (take_vh_lock)
 				lws_vhost_unlock(wsi->a.vhost);
 		}

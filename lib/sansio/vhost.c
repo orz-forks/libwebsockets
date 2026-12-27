@@ -751,10 +751,10 @@ lws_client_h1_conn_known(struct lws *w)
 
 /* ... as any of the connections to wsi's endpoint, listed under name, may do */
 static int
-lws_client_h1_endpoint_known(struct lws *wsi, const char *name)
+lws_client_h1_endpoint_known_on(struct lws *wsi, const char *name,
+				struct lws_dll2_owner *owner)
 {
-	lws_start_foreach_dll(struct lws_dll2 *, d,
-			lws_dll2_get_head(&wsi->a.vhost->dll_cli_active_conns_owner)) {
+	lws_start_foreach_dll(struct lws_dll2 *, d, lws_dll2_get_head(owner)) {
 		struct lws *w = lws_container_of(d, struct lws,
 						 dll_cli_active_conns);
 
@@ -769,6 +769,15 @@ lws_client_h1_endpoint_known(struct lws *wsi, const char *name)
 	} lws_end_foreach_dll(d);
 
 	return 0;
+}
+
+static int
+lws_client_h1_endpoint_known(struct lws *wsi, const char *name)
+{
+	return lws_client_h1_endpoint_known_on(wsi, name,
+			&wsi->a.vhost->dll_cli_busy_conns_owner) ||
+	       lws_client_h1_endpoint_known_on(wsi, name,
+			&wsi->a.vhost->dll_cli_active_conns_owner);
 }
 
 /* Can it be given a request right now? */
@@ -787,6 +796,21 @@ lws_client_h1_conn_free(struct lws *w)
 	       (w->client_txn_completing && !w->dll2_cli_txn_queue_owner.count);
 }
 #endif
+
+void
+lws_client_conn_offer(struct lws *wsi)
+{
+	if (lws_dll2_is_detached(&wsi->dll_cli_active_conns))
+		return;
+
+	/*
+	 * There may be many, and the first is taken: the last used is the one
+	 * least likely to be closed by the server just then
+	 */
+	lws_dll2_remove(&wsi->dll_cli_active_conns);
+	lws_dll2_add_head(&wsi->dll_cli_active_conns,
+			  &wsi->a.vhost->dll_cli_active_conns_owner);
+}
 
 int
 lws_vhost_active_conns(struct lws *wsi, struct lws **nwsi, const char *adsin)
@@ -923,10 +947,24 @@ lws_vhost_active_conns(struct lws *wsi, struct lws **nwsi, const char *adsin)
 			if (wsi->a.vhost->client_h1_parallel &&
 			    lwsi_role_h1(w) && !lws_client_h1_conn_free(w)) {
 				if (h1_known < 0)
-					h1_known = lws_client_h1_endpoint_known(
+					h1_known = lws_client_h1_conn_known(w) ||
+						   lws_client_h1_endpoint_known(
 								wsi, adsin);
-				if (h1_known)
+				if (h1_known) {
+					/*
+					 * Those after us need not look at it
+					 * again until it is offered
+					 */
+					lws_dll2_remove(&w->dll_cli_active_conns);
+					if (lws_client_h1_conn_known(w))
+						/* where it is looked for first */
+						lws_dll2_add_head(&w->dll_cli_active_conns,
+						  &wsi->a.vhost->dll_cli_busy_conns_owner);
+					else
+						lws_dll2_add_tail(&w->dll_cli_active_conns,
+						  &wsi->a.vhost->dll_cli_busy_conns_owner);
 					continue;
+				}
 			}
 #endif
 

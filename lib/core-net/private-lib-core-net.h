@@ -865,6 +865,11 @@ struct lws_vhost {
 
 #if defined(LWS_WITH_CLIENT)
 	struct lws_dll2_owner dll_cli_active_conns_owner;
+	struct lws_dll2_owner dll_cli_busy_conns_owner;
+	/**< with client_h1_parallel, those of the above that were found busy,
+	 * put aside so that not every new request has to pass them all:
+	 * lws_client_conn_offer() brings one back.  They are on it with the
+	 * same dll_cli_active_conns, it's just the other list. */
 #endif
 	struct lws_dll2_owner vh_awaiting_socket_owner;
 
@@ -2531,6 +2536,13 @@ int
 lws_protocol_init_vhost(struct lws_vhost *vh, int *any);
 int
 _lws_generic_transaction_completed_active_conn(struct lws **wsi, char take_vh_lock);
+/*
+ * Another request may go on the client connection wsi now, eg, its response is
+ * complete: they find it first.  Does nothing if it is not one that others may
+ * use.  The caller holds the vhost lock.
+ */
+void
+lws_client_conn_offer(struct lws *wsi);
 
 #define ACTIVE_CONNS_SOLO 0
 #define ACTIVE_CONNS_MUXED 1

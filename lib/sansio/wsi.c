@@ -2486,6 +2486,26 @@ lws_wsi_mux_has_request_stream(struct lws *nwsi)
 	return 0;
 }
 
+#if defined(LWS_ROLE_H2)
+/*
+ * Is there a request with a body on the client h2 connection that still waits
+ * for its response?  Until that comes, some of the body may be on its way.
+ */
+static int
+lws_wsi_mux_body_unanswered(struct lws *nwsi)
+{
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&nwsi->mux.child_list_owner)) {
+		struct lws *w = lws_container_of(d, struct lws, mux.sibling_list);
+
+		if (w->client_has_body && lwsi_hdrs_pending(w))
+			return 1;
+	} lws_end_foreach_dll(d);
+
+	return 0;
+}
+#endif
+
 /*
  * A child of a client mux connection closed.  If that was its last request
  * stream and nothing is queued on it, the connection has nothing to do: keep
@@ -2883,6 +2903,21 @@ lws_validity_cb(lws_sorted_usec_list_t *sul)
 	const lws_retry_bo_t *rbo = wsi->retry_policy;
 
 	/* one of either the ping or hangup validity threshold was crossed */
+
+#if defined(LWS_WITH_CLIENT) && defined(LWS_ROLE_H2)
+	if (wsi->validity_hup && lwsi_role_h2(wsi) && lwsi_role_client(wsi) &&
+	    lws_wsi_mux_body_unanswered(wsi)) {
+		/*
+		 * Our PING may still be behind the body on a slow link.  How
+		 * long to wait for the response is up to whoever made the
+		 * request, but no other request is to join it here meanwhile.
+		 */
+		lwsl_wsi_info(wsi, "no reply to validity ping, a body may be on its way");
+		wsi->peer_silent = 1;
+		_lws_validity_confirmed_role(wsi);
+		return;
+	}
+#endif
 
 	if (wsi->validity_hup) {
 		char buf[LWS_PEER_DESC_LEN];

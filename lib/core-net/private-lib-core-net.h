@@ -1512,6 +1512,10 @@ struct lws {
 	unsigned int			client_mux_substream_was:1;
 	/* the request went once more, after a connection that left it unanswered */
 	unsigned int			client_request_retried:1;
+	/* the request has, or had, a body to send */
+	unsigned int			client_has_body:1;
+	/* h2 network connection: the peer left our validity PING unanswered */
+	unsigned int			peer_silent:1;
 #if defined(LWS_CLIENT_HTTP_PROXYING)
 	/* where lws_client_tunnel_rx() got to in the proxy's CONNECT reply */
 	unsigned int			proxy_reply_status_ok:1;

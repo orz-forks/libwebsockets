@@ -122,6 +122,19 @@ rops_rx_h2(struct lws *wsi, const uint8_t *buf, size_t len, int from_transport,
 		return LWS_HPI_RET_PLEASE_CLOSE_ME;
 	}
 
+#if defined(LWS_WITH_CLIENT)
+	if (from_transport && lwsi_role_client(wsi) &&
+	    lws_wsi_is_mux_nwsi(wsi)) {
+		/*
+		 * Anything the server sends shows it is there.  Its answer to
+		 * our PING may have to wait behind the body it is sending,
+		 * which on a slow link takes longer than the hangup allows.
+		 */
+		wsi->peer_silent = 0;
+		lws_validity_confirmed(wsi);
+	}
+#endif
+
 	/*
 	 * Bytes from the peer are activity worth extending the timeout for...
 	 * except the keep-warm idle of a client connection with no stream:

@@ -845,6 +845,16 @@ lws_vhost_active_conns(struct lws *wsi, struct lws **nwsi, const char *adsin)
 				continue;
 			}
 
+			/*
+			 * ...or it left our PING unanswered: it may be dead,
+			 * and a retry of what already waits there must not end
+			 * up waiting beside it
+			 */
+			if (w->peer_silent) {
+				lwsl_wsi_info(w, "peer silent, not joining");
+				continue;
+			}
+
 #if defined(LWS_WITH_HTTP2)
 			/*
 			 * h2: if in usable state already: just use it without

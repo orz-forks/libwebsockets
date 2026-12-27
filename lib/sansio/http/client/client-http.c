@@ -28,6 +28,8 @@ void
 lws_client_http_body_pending(struct lws *wsi, int something_left_to_send)
 {
 	wsi->client_http_body_pending = !!something_left_to_send;
+	if (something_left_to_send)
+		wsi->client_has_body = 1;
 
 #if defined(LWS_ROLE_H1)
 	/*

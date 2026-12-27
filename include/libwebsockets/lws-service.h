@@ -211,6 +211,25 @@ LWS_VISIBLE LWS_EXTERN int
 lws_service_adjust_timeout(struct lws_context *context, int timeout_ms, int tsi);
 
 /**
+ * lws_service_timers_until() - leave timers alone that were due after this
+ * \param context:	Websocket context
+ * \param tsi:		thread service index
+ * \param us:		a time as lws_now_usecs() gives it, or 0 for no limit
+ *
+ * For an event loop that can be late, eg, because the app's own code or the
+ * service of thousands of connections kept it busy.  Most timers are timeouts
+ * for something the peer has to do: when one is due by the time the loop gets
+ * back here, the peer may well have done it, and it just was not looked at yet.
+ *
+ * An event loop that gives the time it last began to poll the sockets has the
+ * timers wait for the next poll in that case, and what came for them is
+ * serviced first.  From then on lws_service_adjust_timeout() counts the time
+ * it returns from \p us, not from now.
+ */
+LWS_VISIBLE LWS_EXTERN void
+lws_service_timers_until(struct lws_context *context, int tsi, lws_usec_t us);
+
+/**
  * lws_service_set_now() - the time is this, for an embedder running its own loop
  * \param context:	lws context
  * \param tsi:		thread service index

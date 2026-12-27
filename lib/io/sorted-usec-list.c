@@ -59,6 +59,9 @@ __lws_sul_service_ripe(lws_dll2_owner_t *own, int own_len, lws_usec_t usnow)
 	if (pt->now_external)
 		usnow = pt->now_us;
 
+	if (pt->timers_until && pt->timers_until < usnow)
+		usnow = pt->timers_until;
+
 	/* must be at least 1 */
 	assert(own_len > 0);
 

@@ -629,6 +629,7 @@ struct lws_context_per_thread {
 	unsigned char accept_pause_warned:1;
 	/**< we logged that a full fds table paused this pt's listeners */
 
+	lws_usec_t timers_until; /* 0, or lws_service_timers_until() */
 	lws_usec_t now_us;	/* now_external: the monotonic time, and */
 	time_t now_wall;	/* the wall time, the embedder last gave */
 

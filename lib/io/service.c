@@ -410,6 +410,16 @@ lws_service_set_now(struct lws_context *context, int tsi, lws_usec_t now_us,
 	return us;
 }
 
+void
+lws_service_timers_until(struct lws_context *context, int tsi, lws_usec_t us)
+{
+	struct lws_context_per_thread *pt = &context->pt[tsi];
+
+	lws_pt_lock(pt, __func__);
+	pt->timers_until = us;
+	lws_pt_unlock(pt);
+}
+
 int
 lws_service_adjust_timeout(struct lws_context *context, int timeout_ms, int tsi)
 {

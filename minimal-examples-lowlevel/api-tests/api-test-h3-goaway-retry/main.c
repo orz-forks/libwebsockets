@@ -47,6 +47,14 @@
  *     reset the first GET's stream while it was still on the connection's
  *     list of streams waiting for inserts, so the second one's close wrote
  *     into it after it was freed.
+ *
+ * And a server that ends the connection before its handshake is complete took
+ * no request, though the client, whose handshake is done, has sent them:
+ *
+ *  F: a POST and a GET, each on a connection of its own to a third server,
+ *     which ends the first two so (the quic_close_in_handshake fault).  The
+ *     POST fails, and the app can tell that the server did not process it.
+ *     The GET goes again, and is answered on a new connection.
  */
 
 #include <libwebsockets.h>
@@ -70,8 +78,18 @@ enum {
 	GRT_D2,
 	GRT_E1,
 	GRT_E2,
+	GRT_F1,
+	GRT_F2,
 
 	GRT_COUNT
+};
+
+enum {
+	SRV_MAIN,
+	SRV_E,	/* its GOAWAY claims it processed nothing */
+	SRV_F,	/* it ends its first connections in their handshake */
+
+	SRV_COUNT
 };
 
 struct grt_req {
@@ -87,13 +105,16 @@ struct grt_req {
 	const char		*fault; /* on its first try */
 	char			want_ok;
 	char			want_hits; /* times the server should hear it */
-	char			srv_e; /* it goes to the second server */
+	char			srv; /* which server it goes to, SRV_ */
+	char			want_refused; /* app is told it can go again */
+	char			refused;
 };
 
 static struct grt_req reqs[GRT_COUNT] = {
 	[GRT_A]  = { .path = "/a",  .method = "GET",  .fault = "h3_req_lost",
 		     .want_ok = 1, .want_hits = 1 },
-	[GRT_B]  = { .path = "/b",  .method = "POST", .fault = "h3_req_lost" },
+	[GRT_B]  = { .path = "/b",  .method = "POST", .fault = "h3_req_lost",
+		     .want_refused = 1 },
 	[GRT_C1] = { .path = "/c1", .method = "GET",  .want_ok = 1,
 		     .want_hits = 1 },
 	[GRT_C2] = { .path = "/c2", .method = "GET",  .fault = "h3_req_lost",
@@ -104,22 +125,27 @@ static struct grt_req reqs[GRT_COUNT] = {
 	[GRT_D2] = { .path = "/d2", .method = "GET",  .want_ok = 1,
 		     .want_hits = 1 },
 	[GRT_E1] = { .path = "/e1", .method = "GET",  .want_hits = 1,
-		     .srv_e = 1 },
+		     .srv = SRV_E },
 	[GRT_E2] = { .path = "/e2", .method = "GET",  .want_hits = 1,
-		     .srv_e = 1 },
+		     .srv = SRV_E },
+	[GRT_F1] = { .path = "/f1", .method = "POST", .srv = SRV_F,
+		     .want_refused = 1 },
+	[GRT_F2] = { .path = "/f2", .method = "GET",  .srv = SRV_F,
+		     .want_ok = 1, .want_hits = 1 },
 };
 
 /* the vhost, and so the connection, each request starts on */
 static const int req_vh[GRT_COUNT] = {
 	[GRT_A] = 0, [GRT_B] = 1, [GRT_C1] = 2, [GRT_C2] = 2,
 	[GRT_D1] = 3, [GRT_D2] = 3, [GRT_E1] = 4, [GRT_E2] = 4,
+	[GRT_F1] = 5, [GRT_F2] = 6,
 };
 
 static struct lws_context *context;
-static struct lws_vhost *vh_cli[5];
+static struct lws_vhost *vh_cli[7];
 static lws_sorted_usec_list_t sul_watchdog, sul_c2, sul_d2;
 static const char *server_addr = "127.0.0.1";
-static int port, port_e, result = 1, finished;
+static int port[SRV_COUNT], result = 1, finished;
 
 static void grt_check(void);
 
@@ -280,7 +306,7 @@ grt_request(int idx)
 	i.address		= server_addr;
 	i.host			= server_addr;
 	i.origin		= server_addr;
-	i.port			= r->srv_e ? port_e : port;
+	i.port			= port[(int)r->srv];
 	i.path			= r->path;
 	i.method		= r->method;
 	i.alpn			= "h3";
@@ -385,14 +411,20 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 	case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
 		lwsl_user("%s: CONNECTION_ERROR: %s\n", __func__,
 			  in ? (const char *)in : "(null)");
-		if (r)
+		if (r) {
 			grt_ev("cli failed", r->path, wsi);
+			r->refused = lws_h2_get_peer_rst_status(wsi) ==
+							H2_ERR_REFUSED_STREAM;
+		}
 		grt_req_done(r, -1);
 		break;
 
 	case LWS_CALLBACK_CLOSED_CLIENT_HTTP:
-		if (r)
+		if (r) {
 			grt_ev("cli closed", r->path, wsi);
+			r->refused = lws_h2_get_peer_rst_status(wsi) ==
+							H2_ERR_REFUSED_STREAM;
+		}
 		grt_req_done(r, -1);
 		break;
 
@@ -455,6 +487,12 @@ grt_check(void)
 			grt_finish("a request that should fail was answered", 0);
 			return;
 		}
+		if (r->want_refused && !r->refused) {
+			lwsl_err("%s: %s %s\n", __func__, r->method, r->path);
+			grt_finish("the app was not told that the server did "
+				   "not process its request", 0);
+			return;
+		}
 		/*
 		 * the server hears once each request it answers, or whose
 		 * reply came, and the POST never
@@ -492,7 +530,8 @@ grt_check(void)
 
 	grt_finish("lost GETs answered on a new connection, the lost POST "
 		   "failed, a closing connection took no new GET, GETs whose "
-		   "replies came were not sent again", 1);
+		   "replies came were not sent again, requests cut off by the "
+		   "server's handshake were known to be unprocessed", 1);
 }
 
 static void
@@ -522,17 +561,19 @@ main(int argc, const char **argv)
 	info.fd_limit_per_thread = 0;
 
 	if ((p = lws_cmdline_option(argc, argv, "-p")))
-		port = atoi(p);
+		port[SRV_MAIN] = atoi(p);
 	if ((p = lws_cmdline_option(argc, argv, "--port-e")))
-		port_e = atoi(p);
+		port[SRV_E] = atoi(p);
+	if ((p = lws_cmdline_option(argc, argv, "--port-f")))
+		port[SRV_F] = atoi(p);
 	cert = lws_cmdline_option(argc, argv, "--cert");
 	key = lws_cmdline_option(argc, argv, "--key");
-	if (!cert || !key || port < 1 || port > 65535 || port_e < 1 ||
-	    port_e > 65535) {
-		lwsl_err("-p <port>, --port-e <port>, --cert and --key are "
-			 "required\n");
-		return 1;
-	}
+	for (n = 0; n < SRV_COUNT; n++)
+		if (!cert || !key || port[n] < 1 || port[n] > 65535) {
+			lwsl_err("-p <port>, --port-e <port>, --port-f <port>, "
+				 "--cert and --key are required\n");
+			return 1;
+		}
 
 	signal(SIGINT, sigint_handler);
 	lwsl_user("LWS API selftest: h3 GOAWAY and retry of unanswered GETs\n");
@@ -547,7 +588,7 @@ main(int argc, const char **argv)
 	}
 
 	/* an alpn naming h3 has the vhost bring up a quic listener too */
-	info.port			= port;
+	info.port			= port[SRV_MAIN];
 	info.protocols			= protocols_srv;
 	info.ssl_cert_filepath		= cert;
 	info.ssl_private_key_filepath	= key;
@@ -567,10 +608,24 @@ main(int argc, const char **argv)
 	fi.type = LWSFI_ALWAYS;
 	if (lws_fi_add(&info.fic, &fi))
 		goto bail;
-	info.port			= port_e;
+	info.port			= port[SRV_E];
 	info.vhost_name			= "srv-e";
 	if (!lws_create_vhost(context, &info)) { /* it takes the fault */
 		lwsl_err("Failed to create the second server vhost\n");
+		goto bail;
+	}
+
+	/* F's server, that ends its first two connections in the handshake */
+	memset(&fi, 0, sizeof(fi));
+	fi.name = "quic_close_in_handshake";
+	fi.type = LWSFI_DETERMINISTIC;
+	fi.count = 2;
+	if (lws_fi_add(&info.fic, &fi))
+		goto bail;
+	info.port			= port[SRV_F];
+	info.vhost_name			= "srv-f";
+	if (!lws_create_vhost(context, &info)) { /* it takes the fault */
+		lwsl_err("Failed to create the third server vhost\n");
 		goto bail;
 	}
 
@@ -585,7 +640,8 @@ main(int argc, const char **argv)
 		/* the vhost keeps the name */
 		static const char * const names[] = { "cli-a", "cli-b",
 						      "cli-c", "cli-d",
-						      "cli-e" };
+						      "cli-e", "cli-f",
+						      "cli-g" };
 
 		info.vhost_name = names[n];
 		vh_cli[n] = lws_create_vhost(context, &info);
@@ -602,7 +658,8 @@ main(int argc, const char **argv)
 
 	if (grt_request(GRT_A) || grt_request(GRT_B) || grt_request(GRT_C1) ||
 	    grt_request(GRT_D1) || grt_request(GRT_E1) ||
-	    grt_request(GRT_E2)) {
+	    grt_request(GRT_E2) || grt_request(GRT_F1) ||
+	    grt_request(GRT_F2)) {
 		lwsl_err("Failed to start the requests\n");
 		goto bail;
 	}

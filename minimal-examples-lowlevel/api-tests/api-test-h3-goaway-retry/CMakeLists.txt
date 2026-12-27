@@ -26,9 +26,11 @@ if (requirements)
 
 	lws_get_free_port(PORT_GRT)
 	lws_get_free_port(PORT_GRT_E)
+	lws_get_free_port(PORT_GRT_F)
 	add_test(NAME api-test-h3-goaway-retry
 		 COMMAND lws-api-test-h3-goaway-retry -p ${PORT_GRT}
 			 --port-e ${PORT_GRT_E}
+			 --port-f ${PORT_GRT_F}
 			 --cert ${GRT_CERTS}/localhost-100y.cert
 			 --key ${GRT_CERTS}/localhost-100y.key)
 	set_tests_properties(api-test-h3-goaway-retry PROPERTIES TIMEOUT 60)

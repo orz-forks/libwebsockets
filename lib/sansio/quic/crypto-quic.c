@@ -1244,6 +1244,20 @@ error_handling:
 			return -1;
 		}
 
+#if defined(LWS_WITH_SYS_FAULT_INJECTION)
+		/*
+		 * quic_close_in_handshake: a server ends the connection when
+		 * only its handshake is left to complete, the client's is done
+		 */
+		if (wsi->quic.qn->is_server &&
+		    lws_fi(&wsi->a.vhost->fic, "quic_close_in_handshake")) {
+			lws_quic_enter_closing_state(wsi,
+					LWS_QUIC_ERR_INTERNAL_ERROR, 0, 0);
+
+			return -1;
+		}
+#endif
+
 #if defined(LWS_WITH_TLS)
 		/*
 		 * Nothing on the QUIC path passes through what TLS over TCP

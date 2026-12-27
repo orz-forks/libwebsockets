@@ -40,8 +40,18 @@ And a reply that came is not a request left unanswered:
    GOAWAY 0 (the `h3_goaway_0` fault), claiming it processed neither.  The
    GETs must fail with the connection, not go again: their replies came.
 
+And a server that ends the connection before its handshake is complete took no
+request, though the client, whose handshake is done, has sent them:
+
+ - F: a POST and a GET, each on a connection of its own to a third server,
+   which ends the first two so (the `quic_close_in_handshake` fault).  The POST
+   fails, and the app can tell from `lws_h2_get_peer_rst_status()` that the
+   server did not process it.  The GET goes again, and is answered on a new
+   connection.
+
 ```
-$ ./lws-api-test-h3-goaway-retry -p 7681 --port-e 7682 --cert ../api-test-ws-close/localhost-100y.cert \
+$ ./lws-api-test-h3-goaway-retry -p 7681 --port-e 7682 --port-f 7683 \
+	--cert ../api-test-ws-close/localhost-100y.cert \
 	--key ../api-test-ws-close/localhost-100y.key
 ```
 

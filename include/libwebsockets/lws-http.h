@@ -1587,7 +1587,8 @@ enum lws_h2_errors {
  * This lets user code distinguish, for example, H2_ERR_REFUSED_STREAM (the
  * stream was never processed and may be retried elsewhere) from other failures.
  * That one is also returned for a client's request that the server's GOAWAY says
- * it did not process, and on h3, for one reset with H3_REQUEST_REJECTED.
+ * it did not process, and on h3, for one reset with H3_REQUEST_REJECTED or on a
+ * connection the server ended before its handshake was complete.
  */
 LWS_VISIBLE LWS_EXTERN uint32_t
 lws_h2_get_peer_rst_status(struct lws *wsi);

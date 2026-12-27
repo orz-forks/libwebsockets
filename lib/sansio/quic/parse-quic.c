@@ -1637,6 +1637,22 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 							 "peer closed quic, error",
 				qn->peer_gone_graceful ? 0 : (int)err_code);
 
+#if defined(LWS_WITH_CLIENT) && defined(LWS_ROLE_H3)
+			/*
+			 * Our handshake is done, so requests may have gone out,
+			 * but the server's is not: once it is, the server must
+			 * say this in a 1-RTT packet (RFC 9000 10.2.3), and
+			 * until then it must not process any of ours (RFC 9001
+			 * 5.7).  So it took none of the requests.  What went in
+			 * 0-RTT it may have.
+			 */
+			if (!qn->is_server && nwsi->h3.h3n &&
+			    qn->handshake_done &&
+			    level == LWS_QUIC_LEVEL_HANDSHAKE &&
+			    qn->early_data_status == LWS_0RTT_STATUS_NONE)
+				lws_wsi_mux_goaway(nwsi, 0);
+#endif
+
 			return -3; /* Terminate parsing and connection cleanly (Peer closed) */
 		}
 

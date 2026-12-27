@@ -2745,14 +2745,15 @@ lws_wsi_mux_refused(struct lws *w)
 #if defined(LWS_ROLE_H2)
 	w->h2.peer_rst_status = H2_ERR_REFUSED_STREAM;
 #endif
-	lws_wsi_close_cause_set(w, "refused by GOAWAY", 0);
+	lws_wsi_close_cause_set(w, "not processed by the server", 0);
 #if defined(LWS_ROLE_H3)
 	/* one lws may send again by itself restarts from its close */
 	lws_h3_client_retry(w);
 #endif
 	/* nothing more is to go out on it, so nothing to flush first */
 	lwsi_set_skt_unusable(w, 1);
-	lws_close_free_wsi(w, LWS_CLOSE_STATUS_NOSTATUS, "refused by GOAWAY");
+	lws_close_free_wsi(w, LWS_CLOSE_STATUS_NOSTATUS,
+			   "not processed by the server");
 }
 
 /*
@@ -2760,6 +2761,9 @@ lws_wsi_mux_refused(struct lws *w)
  * client connection.  It goes on to answer those on streams below refused_sid.
  * Those above it has not processed, nor will it, and the same goes for any that
  * has not gone out yet (RFC 9113 6.8, RFC 9114 5.2).
+ *
+ * A quic server that ends the connection before its handshake is complete has
+ * said the same of every request: then refused_sid is 0.
  *
  * Returns nonzero if that leaves no request on the connection.
  */

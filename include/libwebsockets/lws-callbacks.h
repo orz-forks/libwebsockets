@@ -429,6 +429,9 @@ enum lws_callback_reasons {
 	 * includes answering with a file, by lws_serve_http_file(): the
 	 * transaction is completed once the file has all gone, as for a file
 	 * served from LWS_CALLBACK_HTTP.
+	 *
+	 * On a vhost with .server_upgrade_optional, >0 has the request
+	 * dispatched as if there was no upgrade instead.
 	 */
 
 	/* ---------------------------------------------------------------------

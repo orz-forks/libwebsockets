@@ -4651,9 +4651,15 @@ raw_transition:
 
 			const char *up = lws_hdr_simple_ptr(wsi,
 							    WSI_TOKEN_UPGRADE);
+			int known = !strcasecmp(up, "websocket") ||
+				    !strcasecmp(up, "h2c");
 
-			if (strcasecmp(up, "websocket") &&
-			    strcasecmp(up, "h2c")) {
+			if (wsi->a.vhost->server_upgrade_optional &&
+			    (!known || wsi->http.rx_content_length))
+				/* no upgrade: it's a request like any other */
+				goto plain_http;
+
+			if (!known) {
 				lwsl_info("Unknown upgrade '%s'\n", up);
 
 				if (lws_return_http_status(wsi,
@@ -4701,6 +4707,9 @@ raw_transition:
 				 */
 
 				if (n > 0) {
+				    if (wsi->a.vhost->server_upgrade_optional)
+					goto plain_http;
+
 				    if (lwsi_state(wsi) == LRS_ISSUING_FILE ||
 					lwsi_state(wsi) == LRS_AWAITING_FILE_READ)
 					return 0;
@@ -4737,6 +4746,7 @@ raw_transition:
 			}
 		}
 
+plain_http:
 		/* no upgrade ack... he remained as HTTP */
 
 		lwsl_info("%s: %s: No upgrade\n", __func__, lws_wsi_tag(wsi));

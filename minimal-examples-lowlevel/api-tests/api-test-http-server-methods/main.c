@@ -9,7 +9,9 @@
  * lws_http_request_has_body() is right about their bodies.  And that with
  * .no_extended_connect, h2 does not offer the extended CONNECT, nor take it.
  * And that the app gets the uri as it was sent with .server_raw_uri, and every
- * value of a custom header sent several times.
+ * value of a custom header sent several times.  And that with
+ * .server_upgrade_optional, a request to upgrade is one like any other if the app
+ * doesn't take it.
  *
  * The app answers with what it was given.  The client is a raw one, that sends
  * the bytes of each request itself.
@@ -33,6 +35,7 @@ struct leg {
 	const char	*without;	/* and before that, this must not */
 	uint8_t		no_ext;		/* .no_extended_connect */
 	uint8_t		raw;		/* .server_raw_uri */
+	uint8_t		upg;		/* .server_upgrade_optional */
 	uint8_t		any;
 	uint8_t		app;		/* how many requests the app gets */
 	uint8_t		split;		/* send it byte by byte */
@@ -41,6 +44,7 @@ struct leg {
 
 #define H1(_m, _r)	_m " /a HTTP/1.1\r\nHost: x\r\n" _r
 #define URI(_u)		"GET " _u " HTTP/1.1\r\nHost: x\r\n\r\n"
+#define UPG(_m, _p, _r)	H1(_m, "Connection: Upgrade\r\nUpgrade: " _p "\r\n" _r)
 
 static const struct leg legs[] = {
 	/* h1: what lws knows, whatever the case */
@@ -156,6 +160,27 @@ static const struct leg legs[] = {
 	  .expect = "GET /a%zz%0a%2 body 0 0", .raw = 1, .app = 1 },
 	{ .method = "GET", .path = "/a\x01",	.expect = "[GOAWAY 1]", .raw = 1 },
 
+	/* an upgrade the app doesn't take: it says so with its answer, or > 0 */
+
+	{ .h1 = UPG("GET", "websocket", "\r\n"), .expect = " 401 " },
+	{ .h1 = UPG("GET", "h2c", "\r\n"),	.expect = " 401 " },
+	{ .h1 = UPG("GET", "foo", "\r\n"),	.expect = " 403 " },
+	{ .h1 = UPG("POST", "websocket", "Content-Length: 4\r\n\r\ndata"),
+	  .expect = " 400 " },
+	{ .h1 = UPG("GET", "websocket", "\r\n"),
+	  .expect = "GET /a body 0 0", .upg = 1, .app = 1 },
+	{ .h1 = UPG("GET", "websocket", "\r\n") H1("OPTIONS", "\r\n"),
+	  .expect = "OPTIONS /a body 0 0", .upg = 1, .app = 2 },
+	{ .h1 = UPG("GET", "h2c", "HTTP2-Settings: AAMAAABk\r\n\r\n"),
+	  .expect = "GET /a body 0 0", .upg = 1, .app = 1 },
+	{ .h1 = UPG("OPTIONS", "TLS/1.2, HTTP/1.1", "\r\n"),
+	  .expect = "OPTIONS /a body 0 0", .upg = 1, .app = 1 },
+	{ .h1 = UPG("POST", "websocket", "Content-Length: 4\r\n\r\ndata"),
+	  .expect = "POST /a body 1 4", .upg = 1, .app = 1 },
+	{ .h1 = UPG("POST", "foo", "Transfer-Encoding: chunked\r\n\r\n"
+				   "4\r\ndata\r\n0\r\n\r\n"),
+	  .expect = "POST /a body 1 4", .upg = 1, .app = 1, .split = 1 },
+
 	/* custom headers: one that repeats, around another */
 
 	{ .h1 = H1("GET", "x-a: 1\r\nx-b: 22\r\nX-A: 333\r\n\r\n"),
@@ -217,6 +242,12 @@ callback_app(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 	int n, uri_len;
 
 	switch (reason) {
+	case LWS_CALLBACK_HTTP_CONFIRM_UPGRADE:
+		if (!legs[cur].upg)
+			lws_return_http_status(wsi, HTTP_STATUS_UNAUTHORIZED,
+					       NULL);
+		return 1;
+
 	case LWS_CALLBACK_HTTP:
 		heard++;
 		n = lws_http_get_uri_and_method(wsi, &uri, &uri_len);
@@ -518,7 +549,8 @@ next_leg(lws_sorted_usec_list_t *sul)
 	i.host = server_addr;
 	i.port = port + (legs[cur].h1 ? 0 : 2) + legs[cur].any +
 		 (legs[cur].no_ext ? 2 : 0) +
-		 (legs[cur].raw ? (legs[cur].h1 ? 5 : 4) : 0);
+		 (legs[cur].raw ? (legs[cur].h1 ? 5 : 4) : 0) +
+		 (legs[cur].upg ? 7 : 0);
 	i.method = "RAW";
 	i.local_protocol_name = "peer";
 
@@ -543,7 +575,8 @@ sigint_handler(int sig)
 int main(int argc, const char **argv)
 {
 	static const char * const names[] = { "h1", "h1-any", "h2", "h2-any",
-						"h2-no-ext", "h1-raw", "h2-raw" };
+						"h2-no-ext", "h1-raw", "h2-raw",
+						"h1-upg" };
 	struct lws_context_creation_info info;
 	const char *p;
 	int n = 0;
@@ -582,9 +615,10 @@ int main(int argc, const char **argv)
 		info.vhost_name = names[n];
 		info.server_any_http_method = n == 1 || n == 3;
 		info.no_extended_connect = n == 4;
-		info.server_raw_uri = n >= 5;
+		info.server_raw_uri = n == 5 || n == 6;
+		info.server_upgrade_optional = n == 7;
 		info.options = LWS_SERVER_OPTION_EXPLICIT_VHOSTS;
-		if (n >= 2 && n != 5)
+		if (n >= 2 && n != 5 && n != 7)
 			info.options |= LWS_SERVER_OPTION_H2_PRIOR_KNOWLEDGE;
 		if (!lws_create_vhost(context, &info)) {
 			lwsl_err("Failed to create server vhost\n");
@@ -595,6 +629,7 @@ int main(int argc, const char **argv)
 	/* a mount would be matched with the undecoded path */
 	info.port = CONTEXT_PORT_NO_LISTEN_SERVER;
 	info.vhost_name = "raw-mount";
+	info.server_raw_uri = 1;
 	info.mounts = &mount;
 	if (lws_create_vhost(context, &info)) {
 		lwsl_err("a vhost got both mounts and raw uris\n");

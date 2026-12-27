@@ -1604,6 +1604,19 @@ struct lws_context_creation_info {
 	 * port have to agree on it: a request is parsed before its Host: is
 	 * looked at. */
 
+	uint8_t				server_upgrade_optional;
+	/**< VHOST: what becomes of an h1 request with an Upgrade: that the server
+	 * does not go along with.
+	 *
+	 * 0, the default: it's refused, with a 403 if the protocol is neither
+	 * "websocket" nor "h2c", with a 400 if it is but the request has a body.
+	 * Otherwise LWS_CALLBACK_HTTP_CONFIRM_UPGRADE answers it or hangs up.
+	 *
+	 * 1: it's dispatched with LWS_CALLBACK_HTTP, like one without Upgrade:, as
+	 * RFC 9110 7.8 has it.  LWS_CALLBACK_HTTP_CONFIRM_UPGRADE only comes where
+	 * the upgrade is possible, and returning > 0 from it means that the app
+	 * doesn't want it, not that the app has answered. */
+
 	uint8_t				no_extended_connect;
 	/**< VHOST: if a server's h2 and h3 connections can carry ws, and h3 also
 	 * WebTransport.  A client asks for either with an extended CONNECT

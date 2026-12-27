@@ -975,6 +975,7 @@ struct lws_vhost {
 	uint8_t client_any_http_method; /* 1 = "RAW" etc are http too */
 	uint8_t server_any_http_method; /* 1 = the app gets any token */
 	uint8_t server_raw_uri; /* 1 = the app gets it undecoded */
+	uint8_t server_upgrade_optional; /* 1 = serve it as http if not done */
 };
 
 #if defined(LWS_WITH_DHT)

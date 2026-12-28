@@ -82,7 +82,7 @@ static struct req reqs[MAX_REQ];
 static struct lws_context *context;
 static struct lws_vhost *vh_cli;
 static lws_sorted_usec_list_t sul_next, sul_quiet, sul_start;
-static int result, cur = -1, failures, port = 7681, accepted, started,
+static int result = 1, cur = -1, failures, port = 7681, accepted, started,
 	   completed;
 static const char *server_addr = "127.0.0.1";
 
@@ -368,7 +368,6 @@ int main(int argc, const char **argv)
 		goto bail;
 	}
 
-	result = 1;
 	lws_sul_schedule(context, 0, &sul_next, next_leg, 1);
 
 	while (n >= 0)

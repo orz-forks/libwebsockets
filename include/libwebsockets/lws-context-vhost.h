@@ -1653,6 +1653,15 @@ struct lws_context_creation_info {
 	 * With a proxy it starts again for the handshake, once the proxy has
 	 * connected us. */
 
+#if defined(LWS_ROLE_H1) || defined(LWS_ROLE_H2) || defined(LWS_ROLE_H3)
+	unsigned int			http_proxy_timeout_secs;
+	/**< VHOST: 0 for default (.timeout_secs), or the seconds an http proxy
+	 * has to answer our CONNECT.  It only does once it has connected to the
+	 * server, or has failed to, and may take longer for that than a server
+	 * that is up takes to answer.  A SOCKS5 proxy always has
+	 * .timeout_secs. */
+#endif
+
 	uint8_t				server_no_pipeline_limit;
 	/**< VHOST: how many requests a client may send on an h1 connection
 	 * without waiting for the answers.

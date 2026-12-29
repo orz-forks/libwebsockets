@@ -702,6 +702,9 @@ lws_create_vhost(struct lws_context *context,
 #if defined(LWS_ROLE_H1) || defined(LWS_ROLE_H2)
 	vh->http.http_proxy_port = 0;
 	vh->http.http_proxy_address[0] = '\0';
+	vh->http.http_proxy_timeout_secs = info->http_proxy_timeout_secs ?
+						info->http_proxy_timeout_secs :
+						context->timeout_secs;
 	/* http proxy */
 	if (info->http_proxy_address) {
 		/* override for backwards compatibility */

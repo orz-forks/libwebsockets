@@ -131,7 +131,7 @@ lws_client_connect_4_established(struct lws *wsi, struct lws *wsi_piggyback,
 		}
 
 		lws_set_timeout(wsi, PENDING_TIMEOUT_AWAITING_PROXY_RESPONSE,
-				(int)wsi->a.context->timeout_secs);
+				(int)wsi->a.vhost->http.http_proxy_timeout_secs);
 
 		/* the reply is read from its start, by lws_client_tunnel_rx() */
 		wsi->proxy_reply_status_ok = 0;

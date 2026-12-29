@@ -359,6 +359,7 @@ struct lws_vhost_role_http {
 	const char *error_document_404;
 #if defined(LWS_CLIENT_HTTP_PROXYING)
 	unsigned int http_proxy_port;
+	unsigned int http_proxy_timeout_secs;
 #endif
 };
 

@@ -1591,22 +1591,15 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 			break;
 		check_choked = 1;
 
+		lwsl_debug("servicing child %s\n", lws_wsi_tag(w));
+
 		/*
 		 * we're going to do writable callback for this child.
 		 * move him to be the last child (fair share), for what re-arms
 		 * all of them in the order they are in.
-		 */
-		lwsl_debug("servicing child %s\n", lws_wsi_tag(w));
-		lws_dll2_remove(&w->mux.sibling_list);
-		lws_dll2_add_tail(&w->mux.sibling_list,
-				  &wsi->mux.child_list_owner);
-
-		/*
-		 * We have selected this child for service: clear its POLLOUT
-		 * request now, exactly as the historical
-		 * lws_wsi_mux_move_child_to_tail() did when it was the
-		 * rotation primitive.  Placing the clear here (before the body,
-		 * matching the old helper) matters: every early 'continue' path
+		 *
+		 * This also clears its POLLOUT request.  Placing the clear here
+		 * (before the body) matters: every early 'continue' path
 		 * below was written assuming the flag is already clear, and
 		 * re-arms it explicitly via lws_callback_on_writable(w) /
 		 * lws_wsi_mux_pollout_request(w) only when it wants another
@@ -1619,7 +1612,7 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 		 * on the nwsi every pass; on a level-triggered event loop
 		 * (libuv) the always-writable socket spins at 100% CPU.
 		 */
-		lws_wsi_mux_pollout_clear(w);
+		lws_wsi_mux_move_child_to_tail(w);
 
 		lwsl_info("%s: child %s, sid %llu, (wsistate 0x%x)\n",
 			  __func__, lws_wsi_tag(w), (unsigned long long)w->mux.my_sid,

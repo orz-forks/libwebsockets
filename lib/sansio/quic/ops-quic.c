@@ -6383,11 +6383,7 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 
 			/* fair-share: move this child to the tail before servicing.
 			 * The cached d1 (next) stays valid across the relocate. */
-			lws_dll2_remove(&w->mux.sibling_list);
-			lws_dll2_add_tail(&w->mux.sibling_list,
-					  &wsi->mux.child_list_owner);
-
-			lws_wsi_mux_pollout_clear(w);
+			lws_wsi_mux_move_child_to_tail(w);
 
 #if defined(LWS_ROLE_WS)
 			/*
@@ -8248,26 +8244,21 @@ rops_alpn_negotiated_quic(struct lws *wsi, const char *alpn)
 	if (wsi->mux.parent_wsi)
                 lws_wsi_mux_sibling_disconnect(wsi);
 
+        lws_wsi_mux_insert(wsi, nwsi, 0); /* client first request is stream ID 0 */
+
         /*
-         * Transfer all of wsi's mux children to nwsi.  Under dll2 this is a
-         * per-child remove+add_head; owner.count and the parent_wsi back-link
-         * are kept consistent as we go.
+         * Transfer all of wsi's mux children to nwsi, in the order they are
+         * in, behind stream 0.
          */
         lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 				   lws_dll2_get_head(&wsi->mux.child_list_owner)) {
 		struct lws *c = lws_container_of(d, struct lws, mux.sibling_list);
 
-		lws_dll2_remove(&c->mux.sibling_list);
-		lws_dll2_remove(&c->mux.pollout_list);
+		lws_wsi_mux_child_remove(c);
 		c->mux.parent_wsi = nwsi;
-		lws_dll2_add_head(&c->mux.sibling_list,
-				  &nwsi->mux.child_list_owner);
-		if (c->mux.requested_POLLOUT)
-			lws_dll2_add_head(&c->mux.pollout_list,
-					  &nwsi->mux.pollout_owner);
+		lws_wsi_mux_child_add(c);
 	} lws_end_foreach_dll_safe(d, d1);
 
-        lws_wsi_mux_insert(wsi, nwsi, 0); /* client first request is stream ID 0 */
         if (nwsi->quic.qn->next_stream_id_bidi_local == 0)
                 nwsi->quic.qn->next_stream_id_bidi_local = 4;
         lws_set_timeout(nwsi, NO_PENDING_TIMEOUT, 0);

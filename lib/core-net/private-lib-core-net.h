@@ -54,6 +54,14 @@ struct lws_muxable {
 	lws_dll2_t		 pollout_list;
 
 	/*
+	 * The last in each of the two lists that had no turn yet since it
+	 * joined, NULL if all had.  None behind it is new: the next new one
+	 * goes there, without a look at the others.
+	 */
+	lws_dll2_t		 *child_last_new;
+	lws_dll2_t		 *pollout_last_new;
+
+	/*
 	 * Q-8: was unsigned int.  H2 stream IDs are 32-bit, but QUIC stream IDs
 	 * are 62-bit; a 32-bit field silently truncated them, so streams with
 	 * ids >= 2^32 were mis-looked-up and got frames emitted with the wrong
@@ -1025,8 +1033,12 @@ void
 lws_wsi_mux_pollout_clear(struct lws *wsi);
 int
 lws_wsi_mux_mark_parents_needing_writeable(struct lws *wsi);
-struct lws *
-lws_wsi_mux_move_child_to_tail(struct lws *parent_wsi);
+void
+lws_wsi_mux_child_add(struct lws *wsi);
+void
+lws_wsi_mux_child_remove(struct lws *wsi);
+void
+lws_wsi_mux_move_child_to_tail(struct lws *wsi);
 int
 lws_wsi_mux_action_pending_writeable_reqs(struct lws *wsi);
 

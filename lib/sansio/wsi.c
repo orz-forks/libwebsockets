@@ -2379,6 +2379,71 @@ int lws_wsi_keepalive_timeout_eff(struct lws *wsi) {
 
 #if defined(LWS_ROLE_H2) || defined(LWS_ROLE_MQTT) || defined(LWS_ROLE_QUIC)
 
+static void
+lws_wsi_mux_list_add(struct lws_dll2 *d, struct lws_dll2_owner *owner,
+		     struct lws_dll2 **last_new, int had_turn)
+{
+	if (had_turn) {
+		lws_dll2_add_tail(d, owner);
+		return;
+	}
+
+	if (*last_new)
+		lws_dll2_add_insert(d, *last_new);
+	else
+		lws_dll2_add_head(d, owner);
+	*last_new = d;
+}
+
+/*
+ * A new child has its first turn ahead of those that had theirs, eg, a request
+ * does not wait for each of the uploads to send some more, but behind the other
+ * new ones: requests go out in the order they were made.
+ */
+
+void lws_wsi_mux_child_add(struct lws *wsi) {
+	struct lws_muxable *p = &wsi->mux.parent_wsi->mux;
+
+	lws_wsi_mux_list_add(&wsi->mux.sibling_list, &p->child_list_owner,
+			     &p->child_last_new, wsi->mux.had_turn);
+	if (wsi->mux.requested_POLLOUT)
+		lws_wsi_mux_list_add(&wsi->mux.pollout_list, &p->pollout_owner,
+				     &p->pollout_last_new, wsi->mux.had_turn);
+}
+
+/* Call it before wsi moves or goes: the next new one is not to join behind it */
+
+static void lws_wsi_mux_child_not_new(struct lws *wsi) {
+	struct lws_muxable *p;
+	struct lws_dll2 *d;
+
+	if (!wsi->mux.parent_wsi)
+		return;
+
+	p = &wsi->mux.parent_wsi->mux;
+
+	/* some had their turn and are still ahead of it: those are passed too */
+	for (d = p->child_last_new; d; d = lws_dll2_get_prev(d)) {
+		struct lws *w = lws_container_of(d, struct lws,
+						 mux.sibling_list);
+
+		if (w != wsi && !w->mux.had_turn)
+			break;
+	}
+	p->child_last_new = d;
+
+	/* in this one, all ahead of a new one are new */
+	if (p->pollout_last_new == &wsi->mux.pollout_list)
+		p->pollout_last_new = lws_dll2_get_prev(p->pollout_last_new);
+}
+
+void lws_wsi_mux_child_remove(struct lws *wsi) {
+	lws_wsi_mux_child_not_new(wsi);
+	lws_dll2_remove(&wsi->mux.sibling_list);
+	lws_dll2_remove(&wsi->mux.pollout_list);
+	wsi->mux.parent_wsi = NULL;
+}
+
 void lws_wsi_mux_insert(struct lws *wsi, struct lws *parent_wsi,
 		uint64_t sid) {
 	lwsl_wsi_info(wsi, "par %s: assign sid %llu (curr %llu)", lws_wsi_tag(parent_wsi),
@@ -2403,13 +2468,8 @@ void lws_wsi_mux_insert(struct lws *wsi, struct lws *parent_wsi,
 	}
 #endif
 
-	/* new guy becomes the head child of the parent's mux child list */
-	lws_dll2_add_head(&wsi->mux.sibling_list, &parent_wsi->mux.child_list_owner);
-
 	wsi->mux.had_turn = 0;
-	if (wsi->mux.requested_POLLOUT)
-		lws_dll2_add_head(&wsi->mux.pollout_list,
-				  &parent_wsi->mux.pollout_owner);
+	lws_wsi_mux_child_add(wsi);
 
 #if defined(LWS_ROLE_H2)
 	if (sid && parent_wsi->h2.h2n)
@@ -2427,13 +2487,10 @@ void lws_wsi_mux_pollout_request(struct lws *wsi) {
 	if (!wsi->mux.parent_wsi)
 		return;
 
-	/* a new stream has its first turn ahead of those that had theirs */
-	if (wsi->mux.had_turn)
-		lws_dll2_add_tail(&wsi->mux.pollout_list,
-				  &wsi->mux.parent_wsi->mux.pollout_owner);
-	else
-		lws_dll2_add_head(&wsi->mux.pollout_list,
-				  &wsi->mux.parent_wsi->mux.pollout_owner);
+	lws_wsi_mux_list_add(&wsi->mux.pollout_list,
+			     &wsi->mux.parent_wsi->mux.pollout_owner,
+			     &wsi->mux.parent_wsi->mux.pollout_last_new,
+			     wsi->mux.had_turn);
 }
 
 /* wsi has its turn now, or has no use for one */
@@ -2442,9 +2499,10 @@ void lws_wsi_mux_pollout_clear(struct lws *wsi) {
 	if (!wsi->mux.requested_POLLOUT)
 		return;
 
+	lws_wsi_mux_child_not_new(wsi);
+	lws_dll2_remove(&wsi->mux.pollout_list);
 	wsi->mux.requested_POLLOUT = 0;
 	wsi->mux.had_turn = 1;
-	lws_dll2_remove(&wsi->mux.pollout_list);
 }
 
 /*
@@ -2506,8 +2564,6 @@ void lws_wsi_mux_sibling_disconnect(struct lws *wsi) {
 	if (!wsi->mux.parent_wsi)
 		return;
 
-	lws_dll2_remove(&wsi->mux.sibling_list);
-	lws_dll2_remove(&wsi->mux.pollout_list);
 #if defined(LWS_ROLE_H2)
 	if (wsi->mux.parent_wsi->h2.h2n)
 		lws_h2_sid_remove(wsi->mux.parent_wsi, wsi);
@@ -2517,7 +2573,7 @@ void lws_wsi_mux_sibling_disconnect(struct lws *wsi) {
 	lwsl_wsi_debug(wsi, " disentangled from mux parent %s",
 		       lws_wsi_tag(wsi->mux.parent_wsi));
 
-	wsi->mux.parent_wsi = NULL;
+	lws_wsi_mux_child_remove(wsi);
 }
 
 #if defined(LWS_WITH_CLIENT)
@@ -2683,29 +2739,17 @@ int lws_wsi_mux_mark_parents_needing_writeable(struct lws *wsi) {
 }
 
 /*
- * Move the head mux child of parent_wsi to the tail of its sibling list, and
- * clear its requested_POLLOUT.  Returns the moved child (formerly the head),
- * or NULL if there are no children.  This implements the fair-share rotation
- * used by the POLLOUT service loops.
+ * wsi has its turn now: clear its requested_POLLOUT and move it to the tail of
+ * its sibling list.  This implements the fair-share rotation used by the POLLOUT
+ * service loops.
  */
-struct lws *lws_wsi_mux_move_child_to_tail(struct lws *parent_wsi) {
-	struct lws_dll2 *head;
-	struct lws *w;
+void lws_wsi_mux_move_child_to_tail(struct lws *wsi) {
+	/* before it moves: this goes by who is ahead of it */
+	lws_wsi_mux_pollout_clear(wsi);
 
-	head = lws_dll2_get_head(&parent_wsi->mux.child_list_owner);
-	if (!head)
-		return NULL;
-
-	w = lws_container_of(head, struct lws, mux.sibling_list);
-
-	lws_dll2_remove(&w->mux.sibling_list);
-	lws_dll2_add_tail(&w->mux.sibling_list,
-			  &parent_wsi->mux.child_list_owner);
-
-	/* clear the waiting for POLLOUT on the guy that was chosen */
-	lws_wsi_mux_pollout_clear(w);
-
-	return w;
+	lws_dll2_remove(&wsi->mux.sibling_list);
+	lws_dll2_add_tail(&wsi->mux.sibling_list,
+			  &wsi->mux.parent_wsi->mux.child_list_owner);
 }
 
 /*

@@ -343,20 +343,14 @@ rops_handle_POLLOUT_mqtt(struct lws *wsi)
 		/*
 		 * we're going to do writable callback for this child.
 		 * move him to be the last child (fair share)
+		 *
+		 * This also clears the POLLOUT request we acted on.  Without
+		 * that it stays set and the post-loop
+		 * lws_wsi_mux_action_pending_writeable_reqs() re-arms POLLOUT
+		 * every pass -> level-triggered event loops spin at 100% CPU
+		 * on an always-writable socket.  See ops-h2.c.
 		 */
-		lws_dll2_remove(&w->mux.sibling_list);
-		lws_dll2_add_tail(&w->mux.sibling_list,
-				  &wsi->mux.child_list_owner);
-
-		/*
-		 * Clear the POLLOUT request we acted on, as
-		 * lws_wsi_mux_move_child_to_tail() did when it was the
-		 * rotation primitive.  Without this clear it stays set and
-		 * the post-loop lws_wsi_mux_action_pending_writeable_reqs()
-		 * re-arms POLLOUT every pass -> level-triggered event loops
-		 * spin at 100% CPU on an always-writable socket.  See ops-h2.c.
-		 */
-		lws_wsi_mux_pollout_clear(w);
+		lws_wsi_mux_move_child_to_tail(w);
 
 		lwsl_debug("%s: child %s (wsistate 0x%x)\n", __func__,
 			   lws_wsi_tag(w), (unsigned int)w->wsistate);

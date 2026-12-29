@@ -2930,7 +2930,7 @@ int lws_wsi_mux_apply_queue(struct lws *wsi) {
 			 * the peer raises the limit, and we are called again
 			 */
 			if (lws_wsi_mux_child_count(wsi) + 1 >
-			    wsi->h2.h2n->peer_set.s[H2SET_MAX_CONCURRENT_STREAMS])
+			    lws_h2_client_stream_lim(wsi))
 				break;
 
 			lws_wsi_event(w, LWS_WSIEV_REQ_ISSUE);
@@ -3030,6 +3030,10 @@ __lws_wsi_remove_from_sul(struct lws *wsi)
 #endif
 #if defined(LWS_WITH_SYS_FAULT_INJECTION)
 	lws_sul_cancel(&wsi->sul_fault_timedclose);
+#endif
+#if defined(LWS_ROLE_H2) && defined(LWS_WITH_CLIENT)
+	if (wsi->h2.h2n)
+		lws_sul_cancel(&wsi->h2.h2n->sul_calm);
 #endif
 }
 static void

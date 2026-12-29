@@ -17,6 +17,16 @@ For muxed protocols like h2, they may also queue if the initial connection is
 not up yet, but subsequently the will all join the existing connection
 simultaneously "broadside".
 
+### h2 servers that ask for fewer streams
+
+Requests over the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` stay queued until a
+stream closes.  Some servers, eg, node's, reset streams with `ENHANCE_YOUR_CALM`
+before that limit is reached.  Then lws opens only as many at once as the server
+went on with, and one more each time that many have ended, or a second has gone
+by, until it is back at the server's limit.  The stream that was reset fails to
+the user code as with any other error: `lws_h2_get_peer_rst_status()` tells why,
+and the user code decides if it can send the request again.
+
 ## h1 queueing
 
 The initial wsi to start the network connection becomes the "leader" that

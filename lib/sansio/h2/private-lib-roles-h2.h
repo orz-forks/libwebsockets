@@ -286,6 +286,16 @@ struct lws_h2_netconn {
 	uint32_t sid_count;
 	/* streams ended before they were answered, see G-646 */
 	lws_mux_reset_budget_t reset_budget;
+#if defined(LWS_WITH_CLIENT)
+	/*
+	 * How many streams we open at once after the server told us to calm
+	 * down, 0 if it did not: see lws_h2_client_calm_down()
+	 */
+	lws_sorted_usec_list_t sul_calm;
+	struct lws *calm_nwsi; /* whose h2n this is, for sul_calm */
+	uint32_t calm_lim;
+	uint32_t calm_ended; /* streams that ended well since it last changed */
+#endif
 	uint8_t pps_tx_budget; /* left to send this tx pass */
 	uint8_t pps_tx_pass:1; /* the tx pass sent protocol packets */
 
@@ -539,6 +549,12 @@ int
 lws_h2_client_handshake(struct lws *wsi);
 struct lws *
 lws_wsi_h2_adopt(struct lws *parent_wsi, struct lws *wsi);
+#if defined(LWS_WITH_CLIENT)
+uint32_t
+lws_h2_client_stream_lim(struct lws *nwsi);
+void
+lws_h2_client_stream_ended_well(struct lws *nwsi);
+#endif
 int
 lws_handle_POLLOUT_event_h2(struct lws *wsi);
 /* returns how much of buf was used, or -1: the caller closes the wsi */

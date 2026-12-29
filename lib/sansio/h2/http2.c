@@ -574,6 +574,85 @@ __lws_wsi_server_new(struct lws_vhost *vh, struct lws *parent_wsi,
 	return wsi;
 }
 
+#if defined(LWS_WITH_CLIENT)
+/*
+ * A server may reset a stream with ENHANCE_YOUR_CALM although we keep to its
+ * SETTINGS_MAX_CONCURRENT_STREAMS.  Node's does while the answers it has yet to
+ * send take more memory than it allows a connection, and while it still counts
+ * streams whose END_STREAM we have already.  If what waits took the place of
+ * each stream that is reset, it would be reset as well.
+ *
+ * So we go on with as many streams as the server left us, and try one more each
+ * time that many have ended well, but at least every LWS_H2_CALM_US: those that
+ * are left may be long polls, which never end.
+ */
+#define LWS_H2_CALM_US LWS_US_PER_SEC
+
+static void
+lws_h2_client_calm_raise(struct lws_h2_netconn *h2n)
+{
+	h2n->calm_ended = 0;
+	if (++h2n->calm_lim < h2n->peer_set.s[H2SET_MAX_CONCURRENT_STREAMS])
+		return;
+
+	h2n->calm_lim = 0;
+	lws_sul_cancel(&h2n->sul_calm);
+}
+
+static void
+lws_h2_client_calm_cb(lws_sorted_usec_list_t *sul)
+{
+	struct lws_h2_netconn *h2n = lws_container_of(sul,
+					struct lws_h2_netconn, sul_calm);
+	struct lws *nwsi = h2n->calm_nwsi;
+
+	lws_h2_client_calm_raise(h2n);
+	if (h2n->calm_lim)
+		lws_sul_schedule(nwsi->a.context, nwsi->tsi, &h2n->sul_calm,
+				 lws_h2_client_calm_cb, LWS_H2_CALM_US);
+
+	if (!lwsi_close_started(nwsi) && !lwsi_skt_unusable(nwsi) &&
+	    !lws_dll2_is_empty(&nwsi->dll2_cli_txn_queue_owner))
+		lws_wsi_mux_apply_queue(nwsi);
+}
+
+static void
+lws_h2_client_calm_down(struct lws *nwsi)
+{
+	struct lws_h2_netconn *h2n = nwsi->h2.h2n;
+	/* without the one that was reset */
+	uint32_t left = (uint32_t)lws_wsi_mux_child_count(nwsi) - 1;
+
+	if (!left)
+		left = 1;
+	if (!h2n->calm_lim || left < h2n->calm_lim)
+		h2n->calm_lim = left;
+	h2n->calm_ended = 0;
+
+	h2n->calm_nwsi = nwsi;
+	lws_sul_schedule(nwsi->a.context, nwsi->tsi, &h2n->sul_calm,
+			 lws_h2_client_calm_cb, LWS_H2_CALM_US);
+}
+
+void
+lws_h2_client_stream_ended_well(struct lws *nwsi)
+{
+	struct lws_h2_netconn *h2n = nwsi->h2.h2n;
+
+	if (h2n && h2n->calm_lim && ++h2n->calm_ended >= h2n->calm_lim)
+		lws_h2_client_calm_raise(h2n);
+}
+
+uint32_t
+lws_h2_client_stream_lim(struct lws *nwsi)
+{
+	struct lws_h2_netconn *h2n = nwsi->h2.h2n;
+	uint32_t lim = h2n->peer_set.s[H2SET_MAX_CONCURRENT_STREAMS];
+
+	return h2n->calm_lim && h2n->calm_lim < lim ? h2n->calm_lim : lim;
+}
+#endif
+
 struct lws *
 lws_wsi_h2_adopt(struct lws *parent_wsi, struct lws *wsi)
 {
@@ -589,7 +668,7 @@ lws_wsi_h2_adopt(struct lws *parent_wsi, struct lws *wsi)
 	 */
 #if defined(LWS_WITH_CLIENT)
 	if (lwsi_role_client(parent_wsi))
-		lim = parent_wsi->h2.h2n->peer_set.s[H2SET_MAX_CONCURRENT_STREAMS];
+		lim = lws_h2_client_stream_lim(parent_wsi);
 	else
 #endif
 		lim = parent_wsi->h2.h2n->our_set.s[H2SET_MAX_CONCURRENT_STREAMS];
@@ -3617,6 +3696,11 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 			 * close callbacks via lws_h2_get_peer_rst_status().
 			 */
 			h2n->swsi->h2.peer_rst_status = h2n->hpack_e_dep;
+#if defined(LWS_WITH_CLIENT)
+			if (lwsi_role_client(wsi) &&
+			    h2n->hpack_e_dep == H2_ERR_ENHANCE_YOUR_CALM)
+				lws_h2_client_calm_down(wsi);
+#endif
 			/*
 			 * Nothing more may go out on a reset stream (RFC 9113
 			 * 6.4): no flush and no ws Close, which would only

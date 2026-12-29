@@ -72,6 +72,8 @@
  * what was held back goes, for the server to have finished with the stream
  */
 #define ATK_H2_HOLD_MS		100
+/* h2: how many other streams the server finishes with meanwhile */
+#define ATK_H2_MANY		20
 
 /* how long a replay gets to arrive before its probe */
 #define ATK_REPLAY_SETTLE_MS	500
@@ -870,6 +872,7 @@ static struct {
 					 * once the first stream ended */
 	uint8_t		hold_released;	/* h2: ...which is on its way */
 	uint8_t		hold_till_rx;	/* h2: ...or once the server spoke */
+	uint8_t		hold_mid_frame;	/* h2: ...so nothing may go before */
 	uint8_t		once_phase;	/* h3: ATK_ONCE_PATH, what was sent */
 
 	uint8_t		rx[ATK_RX_MAX];	/* h1: raw; h2 / h3: body bytes */
@@ -2106,6 +2109,85 @@ b_trailers_after_close(struct txb *t)
 }
 
 /*
+ * The same, but the server finishes with many more streams before the late
+ * trailers come.  It must not need to remember each of them.
+ */
+
+static uint32_t
+b_trailers_after_many_close(struct txb *t)
+{
+	uint8_t hb[512], *p = hp_request(hb, HP_METHOD_POST, "/f/index.html");
+	uint32_t sid;
+
+	h2_preface(t);
+	h2_frame(t, H2_HEADERS, H2F_END_HEADERS, 1, hb,
+		 lws_ptr_diff_size_t(p, hb));
+	for (sid = 3; sid < 3 + (2 * ATK_H2_MANY); sid += 2)
+		h2_get(t, sid, "/alive");
+	cn.first_sid = 1;
+	cn.trickle_from = t->len;
+
+	p = hp_lit_name(hb, "x-trailer", "1");
+	h2_frame(t, H2_HEADERS, H2F_END_STREAM | H2F_END_HEADERS, 1, hb,
+		 lws_ptr_diff_size_t(p, hb));
+	h2_get(t, sid, "/alive");
+
+	return sid;
+}
+
+/*
+ * A POST with no content-length, its body only once the server has had time to
+ * dispatch the request, and then its trailers: they end the stream, so they
+ * complete the body.
+ */
+
+static uint32_t
+b_trailers_end_body(struct txb *t)
+{
+	uint8_t hb[512], *p = hp_request(hb, HP_METHOD_POST, ATK_ONCE_PATH);
+
+	h2_preface(t);
+	h2_frame(t, H2_HEADERS, H2F_END_HEADERS, 1, hb,
+		 lws_ptr_diff_size_t(p, hb));
+	cn.trickle_from = t->len;
+	cn.hold_till_rx = 1;
+
+	h2_frame(t, H2_DATA, 0, 1, ATK_ONCE_BODY, strlen(ATK_ONCE_BODY));
+	p = hp_lit_name(hb, "x-trailer", "1");
+	h2_frame(t, H2_HEADERS, H2F_END_STREAM | H2F_END_HEADERS, 1, hb,
+		 lws_ptr_diff_size_t(p, hb));
+
+	return 1;
+}
+
+/*
+ * The same, all at once but for the end of the trailers, which comes after the
+ * request was dispatched, with a request on another stream.  They were begun
+ * with the request's header table there and are finished without it.
+ */
+
+static uint32_t
+b_trailers_cut(struct txb *t)
+{
+	uint8_t hb[512], *p = hp_request(hb, HP_METHOD_POST, ATK_ONCE_PATH);
+
+	h2_preface(t);
+	h2_frame(t, H2_HEADERS, H2F_END_HEADERS, 1, hb,
+		 lws_ptr_diff_size_t(p, hb));
+	h2_frame(t, H2_DATA, 0, 1, ATK_ONCE_BODY, strlen(ATK_ONCE_BODY));
+	p = hp_lit_name(hb, "x-trailer", "1");
+	h2_frame(t, H2_HEADERS, H2F_END_STREAM | H2F_END_HEADERS, 1, hb,
+		 lws_ptr_diff_size_t(p, hb));
+	cn.first_sid = 1;
+	cn.trickle_from = t->len - 6;
+	cn.hold_till_rx = 1;
+	cn.hold_mid_frame = 1;
+	h2_get(t, 3, "/alive");
+
+	return 3;
+}
+
+/*
  * A POST of a 10-byte body, the body only once the server has had time to
  * dispatch the request: then the body in a DATA without END_STREAM, and a
  * byte more in another DATA, in one write.  The first DATA completes the
@@ -2496,6 +2578,12 @@ static const struct h2_attack h2_attacks[] = {
 	  b_trailers_lost_entry, V_ECHO, 200, 0, NULL },
 	{ "trailers arriving after the server finished their stream",
 	  b_trailers_after_close, V_ECHO, 200, 0, NULL },
+	{ "trailers arriving after the server finished many streams",
+	  b_trailers_after_many_close, V_ECHO, 200, 0, NULL },
+	{ "trailers ending a body with no content-length",
+	  b_trailers_end_body, V_ECHO, 200, 0, ATK_ONCE_PATH },
+	{ "trailers that end after the request was dispatched",
+	  b_trailers_cut, V_ECHO, 200, 0, NULL },
 	{ "DATA after the body completed", b_data_after_body, V_GOAWAY,
 	  H2_ERR_PROTOCOL_ERROR, 0, NULL },
 };
@@ -2622,7 +2710,7 @@ h2_rx(struct lws *wsi, const uint8_t *in, size_t len)
 	 * the server may already have reset the connection after sending
 	 * a GOAWAY that's in this same read
 	 */
-	while (acks--) {
+	while (acks-- && !cn.hold_mid_frame) {
 		memcpy(&buf[LWS_PRE], settings_ack, sizeof(settings_ack));
 		if (lws_write(wsi, &buf[LWS_PRE], sizeof(settings_ack),
 			      LWS_WRITE_RAW) != (int)sizeof(settings_ack))
@@ -3054,7 +3142,9 @@ case_pick(void)
 			/* what the cases ask for */
 			tc.expect = tc.h2a->expect ? tc.h2a->expect : "/alive";
 			tc.lossy = tc.h2a->lossy;
-			tc.check_once = tc.h2a->build == b_data_after_body;
+			tc.check_once = tc.h2a->build == b_data_after_body ||
+					tc.h2a->build == b_trailers_end_body ||
+					tc.h2a->build == b_trailers_cut;
 			srv_completions = 0;
 			lws_strncpy(tc.name, tc.h2a->name, sizeof(tc.name));
 			if (only && !strstr(tc.name, only))

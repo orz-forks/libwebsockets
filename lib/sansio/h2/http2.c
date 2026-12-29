@@ -236,6 +236,27 @@ lws_h2_peer_ended_stream(struct lws *swsi)
 	swsi->h2.END_STREAM = 1;
 }
 
+/*
+ * The peer ended its side of the stream with a frame that had no body in it,
+ * an empty DATA or the trailers.  So nothing took the END_STREAM as the end of
+ * a body with no content-length: that is still to be done.  The stream's body
+ * before it all went in the frames before, which we parsed in order.
+ *
+ * Nonzero if completing the body failed, the stream is to be reset then.
+ */
+
+static int
+lws_h2_ended_after_body(struct lws *swsi)
+{
+	return swsi->h2.END_STREAM &&
+	       lwsi_role_server(swsi) &&
+	       !swsi->h23_stream_carries_ws &&
+	       !swsi->http.content_length_given &&
+	       (lwsi_state(swsi) == LRS_BODY ||
+		lwsi_state(swsi) == LRS_DISCARD_BODY) &&
+	       lws_read_h1(swsi, NULL, 0, 1) < 0;
+}
+
 static struct lws **
 lws_h2_sid_slot(struct lws_h2_netconn *h2n, unsigned int sid)
 {
@@ -515,6 +536,10 @@ __lws_wsi_server_new(struct lws_vhost *vh, struct lws *parent_wsi,
 	}
 #endif
 
+	if (sid > h2n->highest_sid_opened + 2) {
+		h2n->passed_over_after = h2n->highest_sid_opened;
+		h2n->passed_over_before = sid;
+	}
 	h2n->highest_sid_opened = sid;
 
 	lws_wsi_mux_insert(wsi, parent_wsi, sid);
@@ -1778,24 +1803,18 @@ lws_h2_nwsi_rx_renew_timeout(struct lws *wsi)
 				lws_wsi_keepalive_timeout_eff(wsi));
 }
 
-int
-lws_h2_sid_recently_closed(struct lws_h2_netconn *h2n, uint32_t sid)
+/*
+ * Whether the peer opened a stream with a higher id without having used sid.
+ *
+ * Only the last ids it passed over are remembered.  HEADERS on ones from before
+ * are taken for those of a stream we finished with, and dropped: failing the
+ * connection of a peer that did nothing wrong is worse.
+ */
+
+static int
+lws_h2_sid_passed_over(struct lws_h2_netconn *h2n, uint32_t sid)
 {
-	int n;
-
-	for (n = 0; n < LWS_H2_RECENT_CLOSED; n++)
-		if (sid && h2n->recent_closed_sid[n] == sid)
-			return 1;
-
-	return 0;
-}
-
-void
-lws_h2_sid_closed(struct lws_h2_netconn *h2n, uint32_t sid)
-{
-	h2n->recent_closed_sid[h2n->recent_closed_next] = sid;
-	h2n->recent_closed_next = (uint8_t)((h2n->recent_closed_next + 1) %
-					    LWS_H2_RECENT_CLOSED);
+	return sid > h2n->passed_over_after && sid < h2n->passed_over_before;
 }
 
 /*
@@ -1806,8 +1825,8 @@ lws_h2_sid_closed(struct lws_h2_netconn *h2n, uint32_t sid)
  * The stream is closed now, which also takes it off the ah wait list.  Its
  * header block is still decoded, into the sink, since the hpack dynamic
  * table is the whole connection's, as for a HEADERS for a stream we closed.
- * Its sid is recorded as closed, so whatever else the peer had in flight
- * for it is ignored.  The stream was never given a window, so only the
+ * Its sid counts as opened, so whatever else the peer had in flight for it
+ * is ignored.  The stream was never given a window, so only the
  * connection window needs anything for DATA it sends meanwhile, and the
  * straggling DATA handling does that.
  *
@@ -2345,8 +2364,11 @@ lws_h2_parse_frame_header(struct lws *wsi)
 		 * the hpack dynamic table is shared by the whole connection.
 		 * Into the sink then, the way a client does for a stream it
 		 * closed.
+		 *
+		 * Any number of other streams may have closed since then.
 		 */
-		if (!h2n->swsi && lws_h2_sid_recently_closed(h2n, h2n->sid)) {
+		if (!h2n->swsi && h2n->sid <= h2n->highest_sid_opened &&
+		    !lws_h2_sid_passed_over(h2n, h2n->sid)) {
 			lwsl_info("%s: HEADERS for closed sid %u, sinking\n",
 				  __func__, (unsigned int)h2n->sid);
 			if (lws_h2_hpack_sink_start(wsi))
@@ -2395,16 +2417,16 @@ lws_h2_parse_frame_header(struct lws *wsi)
 			new_stream = 1;
 		}
 
-		if (!h2n->swsi->stream.ah && !new_stream &&
-		    lwsi_role_server(h2n->swsi) &&
+		if (!new_stream && lwsi_role_server(h2n->swsi) &&
 		    !lwsi_hdrs_pending(h2n->swsi)) {
 			/*
-			 * Trailers, on a stream that gave its ah back after
-			 * its dispatch.  Nothing in them is kept, so they
-			 * don't take an ah from the pool again, where a full
-			 * pool would fail the connection: they are decoded
-			 * into the sink, for the dynamic table, and the stream
-			 * and their END_STREAM go on as usual (G-028)
+			 * Trailers.  The stream gives its ah back after its
+			 * dispatch, which may be before the last of them is
+			 * here.  Nothing in them is kept, so they don't take
+			 * an ah from the pool again, where a full pool would
+			 * fail the connection: they are decoded into the sink,
+			 * for the dynamic table, and the stream and their
+			 * END_STREAM go on as usual (G-028)
 			 */
 			if (lws_h2_hpack_sink_trailers(h2n->swsi))
 				return 1;
@@ -3113,6 +3135,14 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 						LWS_H2_STATE_HALF_CLOSED_LOCAL)
 				lws_h2_state(h2n->swsi, LWS_H2_STATE_CLOSED);
 
+			if (lws_h2_ended_after_body(h2n->swsi)) {
+				if (lws_h2_rst_stream(h2n->swsi,
+						      H2_ERR_INTERNAL_ERROR,
+						      "body completion failed"))
+					return 1;
+				break;
+			}
+
 #if defined(LWS_WITH_CLIENT)
 			if (h2n->swsi->client_mux_substream) {
 				if (lws_h2_client_stream_done(h2n->swsi))
@@ -3432,20 +3462,7 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 		    !h2n->swsi->h2.END_STREAM) {
 			lws_h2_peer_ended_stream(h2n->swsi);
 
-			/*
-			 * Nothing in the frame was body, so nothing took the
-			 * END_STREAM as the end of a body with no
-			 * content-length: that is still to be done.  The
-			 * stream's body before it all went in the frames
-			 * before, which we parsed in order.
-			 */
-			if (h2n->swsi->h2.END_STREAM &&
-			    lwsi_role_server(h2n->swsi) &&
-			    !h2n->swsi->h23_stream_carries_ws &&
-			    !h2n->swsi->http.content_length_given &&
-			    (lwsi_state(h2n->swsi) == LRS_BODY ||
-			     lwsi_state(h2n->swsi) == LRS_DISCARD_BODY) &&
-			    lws_read_h1(h2n->swsi, NULL, 0, 1) < 0) {
+			if (lws_h2_ended_after_body(h2n->swsi)) {
 				if (lws_h2_rst_stream(h2n->swsi,
 						      H2_ERR_INTERNAL_ERROR,
 						      "body completion failed"))

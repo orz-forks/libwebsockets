@@ -100,6 +100,9 @@ h2, raw frames:
 |CR LF in a value, no or two `:path`, pseudo-header after a regular one, `connection`, `transfer-encoding`, 1500 fields|nothing served|
 |a POST whose trailers refer to a dynamic table entry lws could not keep|served|
 |a POST's trailers arriving after the server finished its stream, then a GET on another stream|the trailers dropped, the GET served|
+|the same, with 20 GETs on other streams answered before the trailers|the trailers dropped, the GET served|
+|a POST to `/body-once` with no content-length, its body and then trailers sent once the request was dispatched|served, and one body completion|
+|the same, with only the last bytes of the trailers sent that late, then a GET on another stream|both served, and one body completion|
 |a POST to `/body-once` with a 10-byte body, sent once the request was dispatched, and a DATA of one byte more in the same write|GOAWAY PROTOCOL_ERROR, and one body completion|
 
 Where the client sends more than the server reads before it gives up on it,

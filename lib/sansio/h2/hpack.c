@@ -1281,23 +1281,24 @@ lws_h2_hpack_sink_ah(struct lws *wsi)
 
 /*
  * The ah a header block decodes into.  Trailers store nothing (see
- * lws_h2_hdrs_are_trailers()), so a stream that already gave its ah back
- * decodes them into the sink rather than taking one from the pool again:
- * only parser_state and lextable_pos are used, as for sinking.
+ * lws_h2_hdrs_are_trailers()), so a server decodes them into the sink: only
+ * parser_state and lextable_pos are used, as for sinking.  Also if the stream
+ * still has its ah, since that may go back in the middle of the block, when the
+ * request is dispatched or its body completes.
  */
 static struct allocated_headers *
 lws_h2_hpack_ah(struct lws *wsi, struct lws_h2_netconn *h2n)
 {
 	if (lws_h2_hpack_sinking(wsi) ||
-	    (!wsi->stream.ah && wsi != lws_get_network_wsi(wsi) &&
-	     lws_h2_hdrs_are_trailers(wsi)))
+	    ((lwsi_role_server(wsi) || !wsi->stream.ah) &&
+	     wsi != lws_get_network_wsi(wsi) && lws_h2_hdrs_are_trailers(wsi)))
 		return h2n->hpack_sink;
 
 	return wsi->stream.ah;
 }
 
 /*
- * A trailers block is starting on a stream with no ah: make the sink ready
+ * A trailers block is starting on a server's stream: make the sink ready
  * for lws_h2_hpack_ah() to decode it into.  The stream and its END_STREAM
  * are handled as usual.  Nonzero only if the connection is failing (OOM).
  */

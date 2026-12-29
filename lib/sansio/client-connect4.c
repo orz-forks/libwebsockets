@@ -58,6 +58,7 @@ lws_client_connect_4_established(struct lws *wsi, struct lws *wsi_piggyback,
 	/* http proxy */
 	if (wsi->a.vhost->http.http_proxy_port) {
 		const char *cpa;
+		char v6[64];
 		int sb;
 		/*
 		 * The CONNECT is composed into the first 256 bytes of the
@@ -79,6 +80,7 @@ lws_client_connect_4_established(struct lws *wsi, struct lws *wsi_piggyback,
 						_WSI_TOKEN_CLIENT_PEER_ADDRESS);
 		if (!cpa)
 			goto failed;
+		cpa = lws_http_client_authority(cpa, v6, sizeof(v6));
 
 		lwsl_wsi_info(wsi, "going via proxy");
 

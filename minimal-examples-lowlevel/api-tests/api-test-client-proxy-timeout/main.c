@@ -12,6 +12,9 @@
  *
  *  - silent: it never answers
  *  - late:   it does after LATE_SECS, and then plays the server as well
+ *  - ::1:    it does at once, and plays the server, if both the request line and
+ *            Host: have the address in brackets, as in RFC 9110 9.3.6.  It is
+ *            silent if not.
  *
  * All legs run at the same time, each on a client vhost of its own.
  */
@@ -24,6 +27,9 @@
 #define LATE_SECS		2
 #define PROXY_TIMEOUT_SECS	3
 #define SLACK_MS		900
+
+#define CONNECT_V6		"CONNECT [::1]:80 HTTP/1.1\r\n" \
+				"Host: [::1]:80\r\n"
 
 struct leg {
 	const char	*name;
@@ -40,6 +46,8 @@ static const struct leg legs[] = {
 	  "silent", PROXY_TIMEOUT_SECS, PROXY_TIMEOUT_SECS, 0 },
 	{ "a late proxy is waited for",
 	  "late", PROXY_TIMEOUT_SECS, LATE_SECS, 1 },
+	{ "a proxy is asked for an IPv6 address in brackets",
+	  "::1", PROXY_TIMEOUT_SECS, 0, 1 },
 };
 
 struct fx_pss {
@@ -64,6 +72,11 @@ callback_fx(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		if (len > 13 && !strncmp((const char *)in, "CONNECT late:", 13)) {
 			p->tx = "HTTP/1.1 200 OK\r\n\r\n";
 			lws_set_timer_usecs(wsi, LATE_SECS * LWS_US_PER_SEC);
+		}
+		if (len > strlen(CONNECT_V6) &&
+		    !strncmp((const char *)in, CONNECT_V6, strlen(CONNECT_V6))) {
+			p->tx = "HTTP/1.1 200 OK\r\n\r\n";
+			lws_callback_on_writable(wsi);
 		}
 		if (len > 4 && !strncmp((const char *)in, "GET ", 4)) {
 			p->tx = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";

@@ -186,7 +186,7 @@ lws_ws_mux_child_pollout(struct lws *w)
 			return -1;
 
 		lws_callback_on_writable(w);
-		w->mux.requested_POLLOUT = 1;
+		lws_wsi_mux_pollout_request(w);
 
 		return 1;
 	}
@@ -207,7 +207,7 @@ lws_ws_mux_child_pollout(struct lws *w)
 		}
 
 		lws_callback_on_writable(w);
-		w->mux.requested_POLLOUT = 1;
+		lws_wsi_mux_pollout_request(w);
 
 		/* otherwise for PING, leave POLLOUT active both ways */
 		return 1;

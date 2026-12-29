@@ -580,7 +580,7 @@ rops_perform_user_POLLOUT_h3(struct lws *wsi)
 			 * acked, which a peer can withhold indefinitely
 			 */
 			lws_callback_on_writable(wsi);
-			wsi->mux.requested_POLLOUT = 1;
+			lws_wsi_mux_pollout_request(wsi);
 		}
 		return 0;
 	}
@@ -593,7 +593,7 @@ rops_perform_user_POLLOUT_h3(struct lws *wsi)
 		}
 		if (lws_has_unsent_buffered_out(wsi)) {
 			lws_callback_on_writable(wsi);
-			wsi->mux.requested_POLLOUT = 1;
+			lws_wsi_mux_pollout_request(wsi);
 		}
 		return 0;
 	}
@@ -671,7 +671,7 @@ rops_perform_user_POLLOUT_h3(struct lws *wsi)
 		/* a read gone to a worker asks for us when it is back */
 		if (!n && lwsi_state(wsi) == LRS_ISSUING_FILE) {
 			lws_callback_on_writable(wsi);
-			wsi->mux.requested_POLLOUT = 1;
+			lws_wsi_mux_pollout_request(wsi);
 		}
 
 		return 0;
@@ -902,7 +902,7 @@ rops_perform_user_POLLOUT_h3(struct lws *wsi)
 		 * but not sent yet. We need to preserve requested_POLLOUT so it gets polled
 		 * again and transitions properly. */
 		lws_callback_on_writable(wsi);
-		wsi->mux.requested_POLLOUT = 1;
+		lws_wsi_mux_pollout_request(wsi);
 
 		return 0;
 	}

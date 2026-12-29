@@ -44,6 +44,16 @@ struct lws_muxable {
 	lws_dll2_t		 sibling_list;
 
 	/*
+	 * Those of the children that have requested_POLLOUT, in the order they
+	 * get their turn: a connection may have thousands of streams that only
+	 * wait for the peer, and what happens each turn must not look at them.
+	 * lws_wsi_mux_pollout_request() and _clear() keep it and
+	 * requested_POLLOUT in step, nothing else may change either.
+	 */
+	lws_dll2_owner_t	 pollout_owner;
+	lws_dll2_t		 pollout_list;
+
+	/*
 	 * Q-8: was unsigned int.  H2 stream IDs are 32-bit, but QUIC stream IDs
 	 * are 62-bit; a 32-bit field silently truncated them, so streams with
 	 * ids >= 2^32 were mis-looked-up and got frames emitted with the wrong
@@ -55,6 +65,7 @@ struct lws_muxable {
 	uint32_t		highest_sid;
 
 	uint8_t			requested_POLLOUT;
+	uint8_t			had_turn; /* since it joined its parent */
 };
 
 #include "private-lib-sansio.h"
@@ -1008,6 +1019,10 @@ void
 lws_wsi_mux_insert(struct lws *wsi, struct lws *parent_wsi, uint64_t sid);
 int
 lws_wsi_mux_has_busy_child(struct lws *parent_wsi);
+void
+lws_wsi_mux_pollout_request(struct lws *wsi);
+void
+lws_wsi_mux_pollout_clear(struct lws *wsi);
 int
 lws_wsi_mux_mark_parents_needing_writeable(struct lws *wsi);
 struct lws *

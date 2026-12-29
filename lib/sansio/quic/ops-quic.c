@@ -6004,7 +6004,7 @@ lws_quic_conn_tx(struct lws *nwsi, uint8_t *buf, size_t max,
 		 * does next (frames that did not fit, a stream's next write)
 		 * must stand, or the listener's next pull passes us over.
 		 */
-		nwsi->mux.requested_POLLOUT = 0;
+		lws_wsi_mux_pollout_clear(nwsi);
 		qn->tx_level = 0;
 		qn->tx_held = 0;
 		qn->tx_full = 0;
@@ -6321,7 +6321,7 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 			int is_peer_initiated = (w->mux.my_sid & 1) != (qn->is_server ? 1 : 0);
 			int is_unidiri = (w->mux.my_sid & 2);
 			if (is_peer_initiated && is_unidiri) {
-				w->mux.requested_POLLOUT = 0;
+				lws_wsi_mux_pollout_clear(w);
 				continue;
 			}
 
@@ -6365,7 +6365,7 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 					lws_callback_on_writable(wsi);
 				}
 				if (!lwsi_flushing_to_close(w)) {
-					w->mux.requested_POLLOUT = 0;
+					lws_wsi_mux_pollout_clear(w);
 					continue;
 				}
 			}
@@ -6377,7 +6377,7 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 			 * is, to be the first to have its turn then.
 			 */
 			if (usable_credit <= 0 && !lwsi_flushing_to_close(w)) {
-				w->mux.requested_POLLOUT = 1;
+				lws_wsi_mux_pollout_request(w);
 				break;
 			}
 
@@ -6387,7 +6387,7 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 			lws_dll2_add_tail(&w->mux.sibling_list,
 					  &wsi->mux.child_list_owner);
 
-			w->mux.requested_POLLOUT = 0;
+			lws_wsi_mux_pollout_clear(w);
 
 #if defined(LWS_ROLE_WS)
 			/*
@@ -8036,7 +8036,7 @@ rops_tx_credit_quic(struct lws *wsi, char peer_to_us, int add)
 					 * told 0 waits to be made writeable:
 					 * the ACK does it for who asked
 					 */
-					wsi->mux.requested_POLLOUT = 1;
+					lws_wsi_mux_pollout_request(wsi);
 				if (cr > (int)headroom)
 					cr = (int)headroom;
 			}
@@ -8255,9 +8255,13 @@ rops_alpn_negotiated_quic(struct lws *wsi, const char *alpn)
 		struct lws *c = lws_container_of(d, struct lws, mux.sibling_list);
 
 		lws_dll2_remove(&c->mux.sibling_list);
+		lws_dll2_remove(&c->mux.pollout_list);
 		c->mux.parent_wsi = nwsi;
 		lws_dll2_add_head(&c->mux.sibling_list,
 				  &nwsi->mux.child_list_owner);
+		if (c->mux.requested_POLLOUT)
+			lws_dll2_add_head(&c->mux.pollout_list,
+					  &nwsi->mux.pollout_owner);
 	} lws_end_foreach_dll_safe(d, d1);
 
         lws_wsi_mux_insert(wsi, nwsi, 0); /* client first request is stream ID 0 */

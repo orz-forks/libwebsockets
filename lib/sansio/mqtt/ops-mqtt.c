@@ -289,7 +289,7 @@ rops_handle_POLLOUT_mqtt(struct lws *wsi)
 
 	wsi = lws_get_network_wsi(wsi);
 
-	wsi->mux.requested_POLLOUT = 0;
+	lws_wsi_mux_pollout_clear(wsi);
 
 	if(lws_dll2_is_empty(&wsi->mux.child_list_owner)) {
 		lwsl_debug("%s: no children\n", __func__);
@@ -356,7 +356,7 @@ rops_handle_POLLOUT_mqtt(struct lws *wsi)
 		 * re-arms POLLOUT every pass -> level-triggered event loops
 		 * spin at 100% CPU on an always-writable socket.  See ops-h2.c.
 		 */
-		w->mux.requested_POLLOUT = 0;
+		lws_wsi_mux_pollout_clear(w);
 
 		lwsl_debug("%s: child %s (wsistate 0x%x)\n", __func__,
 			   lws_wsi_tag(w), (unsigned int)w->wsistate);
@@ -377,7 +377,7 @@ rops_handle_POLLOUT_mqtt(struct lws *wsi)
 	 */
 	if (!wsi->mqtt->inside_payload && wsi->mqtt->ack_tx &&
 	    lws_ring_get_count_waiting_elements(wsi->mqtt->ack_tx, NULL))
-		wsi->mux.requested_POLLOUT = 1;
+		lws_wsi_mux_pollout_request(wsi);
 
 	{
 		int n = lws_wsi_mux_action_pending_writeable_reqs(wsi);

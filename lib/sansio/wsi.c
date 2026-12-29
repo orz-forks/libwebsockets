@@ -2406,10 +2406,45 @@ void lws_wsi_mux_insert(struct lws *wsi, struct lws *parent_wsi,
 	/* new guy becomes the head child of the parent's mux child list */
 	lws_dll2_add_head(&wsi->mux.sibling_list, &parent_wsi->mux.child_list_owner);
 
+	wsi->mux.had_turn = 0;
+	if (wsi->mux.requested_POLLOUT)
+		lws_dll2_add_head(&wsi->mux.pollout_list,
+				  &parent_wsi->mux.pollout_owner);
+
 #if defined(LWS_ROLE_H2)
 	if (sid && parent_wsi->h2.h2n)
 		lws_h2_sid_add(parent_wsi, wsi);
 #endif
+}
+
+/* wsi wants a turn to write: it keeps its place if it had asked already */
+
+void lws_wsi_mux_pollout_request(struct lws *wsi) {
+	if (wsi->mux.requested_POLLOUT)
+		return;
+
+	wsi->mux.requested_POLLOUT = 1;
+	if (!wsi->mux.parent_wsi)
+		return;
+
+	/* a new stream has its first turn ahead of those that had theirs */
+	if (wsi->mux.had_turn)
+		lws_dll2_add_tail(&wsi->mux.pollout_list,
+				  &wsi->mux.parent_wsi->mux.pollout_owner);
+	else
+		lws_dll2_add_head(&wsi->mux.pollout_list,
+				  &wsi->mux.parent_wsi->mux.pollout_owner);
+}
+
+/* wsi has its turn now, or has no use for one */
+
+void lws_wsi_mux_pollout_clear(struct lws *wsi) {
+	if (!wsi->mux.requested_POLLOUT)
+		return;
+
+	wsi->mux.requested_POLLOUT = 0;
+	wsi->mux.had_turn = 1;
+	lws_dll2_remove(&wsi->mux.pollout_list);
 }
 
 /*
@@ -2472,6 +2507,7 @@ void lws_wsi_mux_sibling_disconnect(struct lws *wsi) {
 		return;
 
 	lws_dll2_remove(&wsi->mux.sibling_list);
+	lws_dll2_remove(&wsi->mux.pollout_list);
 #if defined(LWS_ROLE_H2)
 	if (wsi->mux.parent_wsi->h2.h2n)
 		lws_h2_sid_remove(wsi->mux.parent_wsi, wsi);
@@ -2624,7 +2660,7 @@ int lws_wsi_mux_mark_parents_needing_writeable(struct lws *wsi) {
 
 	wsi2 = wsi;
 	while (wsi2) {
-		wsi2->mux.requested_POLLOUT = 1;
+		lws_wsi_mux_pollout_request(wsi2);
 		lwsl_wsi_debug(wsi2, "sid %llu, pending writable",
 			       (unsigned long long)wsi2->mux.my_sid);
 		wsi2 = wsi2->mux.parent_wsi;
@@ -2654,7 +2690,7 @@ struct lws *lws_wsi_mux_move_child_to_tail(struct lws *parent_wsi) {
 			  &parent_wsi->mux.child_list_owner);
 
 	/* clear the waiting for POLLOUT on the guy that was chosen */
-	w->mux.requested_POLLOUT = 0;
+	lws_wsi_mux_pollout_clear(w);
 
 	return w;
 }
@@ -2667,26 +2703,11 @@ struct lws *lws_wsi_mux_move_child_to_tail(struct lws *parent_wsi) {
  * -1 when the request failed.
  */
 int lws_wsi_mux_action_pending_writeable_reqs(struct lws *wsi) {
-	struct lws *nwsi = lws_wsi_socket_owner(wsi);
+	if (!wsi->mux.requested_POLLOUT &&
+	    lws_dll2_is_empty(&wsi->mux.pollout_owner))
+		return 0;
 
-	if (wsi->mux.requested_POLLOUT) {
-		if (lws_io_want_write(nwsi))
-			return -1;
-		return 1;
-	}
-
-	lws_start_foreach_dll(struct lws_dll2 *, d, lws_dll2_get_head(&wsi->mux.child_list_owner)) {
-		struct lws *w = lws_container_of(d, struct lws, mux.sibling_list);
-
-		if (w->mux.requested_POLLOUT) {
-			if (lws_io_want_write(nwsi))
-				return -1;
-			return 1;
-		}
-	}
-	lws_end_foreach_dll(d);
-
-	return 0;
+	return lws_io_want_write(lws_wsi_socket_owner(wsi)) ? -1 : 1;
 }
 
 int lws_wsi_txc_check_skint(struct lws_tx_credit *txc, int32_t tx_cr) {

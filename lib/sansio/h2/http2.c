@@ -3539,15 +3539,20 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 
 		/*
 		 * It may have changed sendability (depends on SID 0 tx credit
-		 * too)... for us and any children waiting on us... reassess
-		 * blockage for all children first
+		 * too)... of the one stream it is for, or if it is for the
+		 * connection, for us and any children waiting on us...
+		 * reassess blockage for all children first
 		 */
-		lws_start_foreach_dll(struct lws_dll2 *, d,
+		if (eff_wsi != wsi) {
+			lws_callback_on_writable(eff_wsi);
+		} else {
+			lws_start_foreach_dll(struct lws_dll2 *, d,
 				lws_dll2_get_head(&wsi->mux.child_list_owner)) {
-			struct lws *w = lws_container_of(d, struct lws,
+				struct lws *w = lws_container_of(d, struct lws,
 							 mux.sibling_list);
-			lws_callback_on_writable(w);
-		} lws_end_foreach_dll(d);
+				lws_callback_on_writable(w);
+			} lws_end_foreach_dll(d);
+		}
 
 		if (eff_wsi->txc.skint &&
 		    !lws_wsi_txc_check_skint(&eff_wsi->txc,

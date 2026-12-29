@@ -1551,7 +1551,7 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 
 	wsi = lws_get_network_wsi(wsi);
 
-	wsi->mux.requested_POLLOUT = 0;
+	lws_wsi_mux_pollout_clear(wsi);
 //	if (!wsi->h2.initialized) {
 //		lwsl_info("pollout on uninitialized http2 conn\n");
 //		return 0;
@@ -1563,15 +1563,16 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 		return 0;
 
 	/*
-	 * Fair-share POLLOUT service via a forward walk.  _safe caches next
-	 * before the body, so relocating the current child to the tail
-	 * (fair-share rotation) or removing it (close) is safe.  The
-	 * rotation does not make the walk terminate by itself: a serviced
-	 * child lands behind the next one's cached next, so two children
-	 * that re-arm on every visit alternate for as long as the pipe is
-	 * not choked.  The bound is the count at pass start: every child
-	 * then present is seen once, and children a callback adds or
-	 * re-arms are picked up on a future pass.
+	 * Fair-share POLLOUT service of the children that asked for it, and
+	 * only those: the others may be thousands.  One comes off the list for
+	 * its turn, and goes to the end of it if it asks again, so two that
+	 * re-arm on every visit alternate for as long as the pipe is not
+	 * choked.  The bound is the count at pass start: every child then
+	 * waiting is seen once, and those a callback adds or re-arms are
+	 * picked up on a future pass.
+	 *
+	 * A callback may close any of the others: nothing is held across it,
+	 * the next one is whoever is the head by then.
 	 *
 	 * The choke test is post-tested, matching the historical do/while:
 	 * the first iteration skips it so a pipe that already looks choked on
@@ -1579,27 +1580,26 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 	 * compression buflist, ...) cannot starve every child.  From the
 	 * second iteration on we re-check before the next sibling, so writes
 	 * that re-arm via 'continue' are still gated the next time round.
+	 * Not after one that had nothing it could write: the pipe is as it was,
+	 * and asking is a syscall, while the peer giving the connection credit
+	 * brings all of them here.
 	 */
-	int first_iteration = 1,
-	    remaining = (int)wsi->mux.child_list_owner.count;
-	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-			lws_dll2_get_head(&wsi->mux.child_list_owner)) {
-		struct lws *w = lws_container_of(d, struct lws, mux.sibling_list);
+	int check_choked = 0,
+	    remaining = (int)wsi->mux.pollout_owner.count;
+	while (remaining-- > 0 &&
+	       !lws_dll2_is_empty(&wsi->mux.pollout_owner)) {
+		struct lws *w = lws_container_of(
+				lws_dll2_get_head(&wsi->mux.pollout_owner),
+				struct lws, mux.pollout_list);
 
-		if (remaining-- <= 0)
+		if (check_choked && lws_send_pipe_choked(wsi))
 			break;
-
-		if (!first_iteration && lws_send_pipe_choked(wsi))
-			break;
-		first_iteration = 0;
-
-		if (!w->mux.requested_POLLOUT)
-			continue;	/* not interested; leave in place */
+		check_choked = 1;
 
 		/*
 		 * we're going to do writable callback for this child.
-		 * move him to be the last child (fair share); the cached d1
-		 * (next) stays valid across the relocate.
+		 * move him to be the last child (fair share), for what re-arms
+		 * all of them in the order they are in.
 		 */
 		lwsl_debug("servicing child %s\n", lws_wsi_tag(w));
 		lws_dll2_remove(&w->mux.sibling_list);
@@ -1614,7 +1614,8 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 		 * matching the old helper) matters: every early 'continue' path
 		 * below was written assuming the flag is already clear, and
 		 * re-arms it explicitly via lws_callback_on_writable(w) /
-		 * requested_POLLOUT = 1 only when it wants another cycle.
+		 * lws_wsi_mux_pollout_request(w) only when it wants another
+		 * cycle.
 		 *
 		 * Without this clear the normal (non-error) path through
 		 * lws_callback_as_writeable() returns having done nothing more
@@ -1623,7 +1624,7 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 		 * on the nwsi every pass; on a level-triggered event loop
 		 * (libuv) the always-writable socket spins at 100% CPU.
 		 */
-		w->mux.requested_POLLOUT = 0;
+		lws_wsi_mux_pollout_clear(w);
 
 		lwsl_info("%s: child %s, sid %llu, (wsistate 0x%x)\n",
 			  __func__, lws_wsi_tag(w), (unsigned long long)w->mux.my_sid,
@@ -1940,7 +1941,7 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 			/* a read gone to a worker asks for us when it is back */
 			if (!n && lwsi_state(w) == LRS_ISSUING_FILE) {
 				lws_callback_on_writable(w);
-				(w)->mux.requested_POLLOUT = 1;
+				lws_wsi_mux_pollout_request(w);
 			}
 
 			continue;
@@ -2008,6 +2009,7 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 			    w->h2.h2_state == LWS_H2_STATE_CLOSED) {
 				lwsl_wsi_debug(w, "no writeable cb after "
 						  "END_STREAM");
+				check_choked = 0;
 				continue;
 			}
 
@@ -2025,8 +2027,10 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 			 */
 			if (lwsi_state(w) == LRS_ISSUE_HTTP_BODY &&
 			    lws_wsi_txc_check_skint(&w->txc,
-						    lws_h2_tx_cr_get(w)))
+						    lws_h2_tx_cr_get(w))) {
+				check_choked = 0;
 				continue;
+			}
 		}
 #endif
 
@@ -2089,8 +2093,7 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 			}
 #endif
 		}
-
-	} lws_end_foreach_dll_safe(d, d1);
+	}
 
 	// lws_wsi_mux_dump_waiting_children(wsi);
 

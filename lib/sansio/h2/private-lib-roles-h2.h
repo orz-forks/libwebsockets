@@ -273,6 +273,17 @@ struct lws_h2_netconn {
 	struct lws *swsi;
 	lws_dll2_owner_t pps_owner; /* protocol sends to issue, oldest at tail */
 	struct lws_h2_protocol_send *pps_tx; /* the one IO is writing */
+
+	/*
+	 * The streams that have an id, by that: every frame names one, and
+	 * there may be thousands.  The table doubles as they fill it, sid_tbl
+	 * is NULL while the few slots here do.
+	 */
+#define LWS_H2_SID_SLOTS_MIN 16
+	struct lws *sid_tbl_min[LWS_H2_SID_SLOTS_MIN];
+	struct lws **sid_tbl;
+	uint32_t sid_slots; /* of sid_tbl */
+	uint32_t sid_count;
 	/* streams ended before they were answered, see G-646 */
 	lws_mux_reset_budget_t reset_budget;
 	uint8_t pps_tx_budget; /* left to send this tx pass */
@@ -464,6 +475,10 @@ lws_h2_ws_drain_parked_tx(struct lws *nwsi, struct lws *wsi);
 #endif
 struct lws *
 lws_wsi_mux_from_id(struct lws *wsi, unsigned int sid);
+void
+lws_h2_sid_add(struct lws *nwsi, struct lws *wsi);
+void
+lws_h2_sid_remove(struct lws *nwsi, struct lws *wsi);
 int
 lws_hpack_interpret(struct lws *wsi, unsigned char c);
 int

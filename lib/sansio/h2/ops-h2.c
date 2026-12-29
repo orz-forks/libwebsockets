@@ -834,6 +834,7 @@ rops_destroy_role_h2(struct lws *wsi)
 
 		if (wsi->h2.h2n) {
 			lws_h2_hpack_sink_destroy(wsi);
+			lws_free(wsi->h2.h2n->sid_tbl);
 			lws_free_set_NULL(wsi->h2.h2n);
 		}
 	}

@@ -50,6 +50,7 @@ struct lws_muxable {
 	 * (truncated) id.  uint64_t holds both with room to spare.
 	 */
 	uint64_t		my_sid;
+	struct lws		*sid_next; /* h2: same slot of h2n's sid_tbl */
 
 	uint32_t		highest_sid;
 

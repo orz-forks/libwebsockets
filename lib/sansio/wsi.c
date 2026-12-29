@@ -2405,6 +2405,11 @@ void lws_wsi_mux_insert(struct lws *wsi, struct lws *parent_wsi,
 
 	/* new guy becomes the head child of the parent's mux child list */
 	lws_dll2_add_head(&wsi->mux.sibling_list, &parent_wsi->mux.child_list_owner);
+
+#if defined(LWS_ROLE_H2)
+	if (sid && parent_wsi->h2.h2n)
+		lws_h2_sid_add(parent_wsi, wsi);
+#endif
 }
 
 /*
@@ -2421,17 +2426,6 @@ int lws_wsi_mux_has_busy_child(struct lws *parent_wsi) {
 	lws_end_foreach_dll(d);
 
 	return 0;
-}
-
-struct lws *lws_wsi_mux_from_id(struct lws *parent_wsi, unsigned int sid) {
-	lws_start_foreach_dll(struct lws_dll2 *, d, lws_dll2_get_head(&parent_wsi->mux.child_list_owner)) {
-		struct lws *wsi = lws_container_of(d, struct lws, mux.sibling_list);
-		if ((unsigned int)wsi->mux.my_sid == sid)
-			return wsi;
-	}
-	lws_end_foreach_dll(d);
-
-	return NULL;
 }
 
 void lws_wsi_mux_dump_children(struct lws *wsi) {
@@ -2478,6 +2472,10 @@ void lws_wsi_mux_sibling_disconnect(struct lws *wsi) {
 		return;
 
 	lws_dll2_remove(&wsi->mux.sibling_list);
+#if defined(LWS_ROLE_H2)
+	if (wsi->mux.parent_wsi->h2.h2n)
+		lws_h2_sid_remove(wsi->mux.parent_wsi, wsi);
+#endif
 	lwsl_wsi_debug(wsi, " disentangled from mux parent %s",
 		       lws_wsi_tag(wsi->mux.parent_wsi));
 

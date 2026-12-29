@@ -236,6 +236,100 @@ lws_h2_peer_ended_stream(struct lws *swsi)
 	swsi->h2.END_STREAM = 1;
 }
 
+static struct lws **
+lws_h2_sid_slot(struct lws_h2_netconn *h2n, unsigned int sid)
+{
+	/*
+	 * The ids of the streams either side opens are every second number, in
+	 * order, so without the lowest bit they spread evenly as they are
+	 */
+	if (!h2n->sid_tbl)
+		return &h2n->sid_tbl_min[(sid >> 1) &
+					 (LWS_H2_SID_SLOTS_MIN - 1)];
+
+	return &h2n->sid_tbl[(sid >> 1) & (h2n->sid_slots - 1)];
+}
+
+static void
+lws_h2_sid_link(struct lws_h2_netconn *h2n, struct lws *wsi)
+{
+	struct lws **slot = lws_h2_sid_slot(h2n, (unsigned int)wsi->mux.my_sid);
+
+	wsi->mux.sid_next = *slot;
+	*slot = wsi;
+}
+
+/* wsi, a stream on nwsi, has its id: frames for that find it from now on */
+
+void
+lws_h2_sid_add(struct lws *nwsi, struct lws *wsi)
+{
+	struct lws_h2_netconn *h2n = nwsi->h2.h2n;
+	uint32_t n, slots = h2n->sid_tbl ? h2n->sid_slots :
+					   LWS_H2_SID_SLOTS_MIN;
+
+	if (h2n->sid_count >= slots) {
+		struct lws **was = h2n->sid_tbl ? h2n->sid_tbl :
+						  h2n->sid_tbl_min,
+			   **tbl = lws_zalloc(sizeof(*tbl) * slots * 2,
+					      "h2 sids");
+
+		/* without the memory, looking one up takes longer, no more */
+		if (tbl) {
+			h2n->sid_tbl = tbl;
+			h2n->sid_slots = slots * 2;
+
+			for (n = 0; n < slots; n++)
+				while (was[n]) {
+					struct lws *w = was[n];
+
+					was[n] = w->mux.sid_next;
+					lws_h2_sid_link(h2n, w);
+				}
+
+			if (was != h2n->sid_tbl_min)
+				lws_free(was);
+		}
+	}
+
+	lws_h2_sid_link(h2n, wsi);
+	h2n->sid_count++;
+}
+
+/* wsi leaves nwsi.  It may never have had an id */
+
+void
+lws_h2_sid_remove(struct lws *nwsi, struct lws *wsi)
+{
+	struct lws_h2_netconn *h2n = nwsi->h2.h2n;
+	struct lws **pw = lws_h2_sid_slot(h2n, (unsigned int)wsi->mux.my_sid);
+
+	while (*pw && *pw != wsi)
+		pw = &(*pw)->mux.sid_next;
+
+	if (!*pw)
+		return;
+
+	*pw = wsi->mux.sid_next;
+	wsi->mux.sid_next = NULL;
+	h2n->sid_count--;
+}
+
+struct lws *
+lws_wsi_mux_from_id(struct lws *nwsi, unsigned int sid)
+{
+	struct lws *wsi;
+
+	if (!nwsi->h2.h2n)
+		return NULL;
+
+	wsi = *lws_h2_sid_slot(nwsi->h2.h2n, sid);
+	while (wsi && (unsigned int)wsi->mux.my_sid != sid)
+		wsi = wsi->mux.sid_next;
+
+	return wsi;
+}
+
 /*
  * Queue a WINDOW_UPDATE giving the peer \p credit more on stream \p sid, or
  * the connection if sid is 0.
@@ -4422,7 +4516,10 @@ lws_h2_client_handshake_composed(struct lws *wsi, uint8_t *buf, size_t size)
 	 * open streams in ascending sid order
 	 */
 
-	wsi->mux.my_sid = sid;
+	if (!wsi->mux.my_sid) {
+		wsi->mux.my_sid = sid;
+		lws_h2_sid_add(nwsi, wsi);
+	}
 	if (sid > nwsi->h2.h2n->highest_sid_opened)
 		nwsi->h2.h2n->highest_sid_opened = sid;
 	lwsl_info("%s: %s: assigning SID %d at header send\n", __func__,

@@ -53,6 +53,11 @@
  * must get all the server wrote before closing, although the server closed
  * with the client's data unread.
  *
+ * The hold legs have the side that is told of the peer's Close hold the answer
+ * with lws_ws_hold_close_answer() and send several messages first: it must
+ * get its writeable callbacks for them, and the peer must see the answer only
+ * when they have all been written.
+ *
  * Every leg must finish its close promptly and without the service loop
  * spinning meanwhile: a close handshake that only ends at its timeout, or
  * a service loop that goes around without waiting, fails the leg. *
@@ -127,6 +132,8 @@ struct leg {
 					 * without a close handshake */
 	uint8_t		fallback;	/* the client's QUIC datagrams are
 					 * lost, so it falls back to h2 */
+	uint8_t		hold;		/* the side that is told of the close
+					 * sends more before it is answered */
 };
 
 enum reason {
@@ -162,48 +169,64 @@ static const struct leg legs[] = {
 	 * connections are closed by the time each leg ends.
 	 */
 	{ "h1, pmd, server sends to a client not reading", "cli-pmd", "http/1.1",
-							0, 1, 0, 0, STALL_TX_DRAIN, 0, 0, 0 },
+							0, 1, 0, 0, STALL_TX_DRAIN, 0, 0, 0, 0 },
 	{ "h1, server closes with tx buffered, client not reading", "cli",
-					"http/1.1", 0, 1, 0, 0, STALL_CLOSE_FLUSH, 0, 0, 0 },
+					"http/1.1", 0, 1, 0, 0, STALL_CLOSE_FLUSH, 0, 0, 0, 0 },
 	{ "h1, server closes on a full socket, client not reading", "cli",
-					"http/1.1", 0, 1, 0, 0, STALL_CLOSE_FULL, 0, 0, 0 },
-	{ "h1, client-initiated",		"cli",	   "http/1.1", 0, 0, 0, 0, 0, 0, 0, 0 },
-	{ "h1, server-initiated",		"cli",	   "http/1.1", 0, 1, 0, 0, 0, 0, 0, 0 },
-	{ "h2, client-initiated",		"cli",	   "h2",       1, 0, 0, 0, 0, 0, 0, 0 },
-	{ "h2, server-initiated",		"cli",	   "h2",       1, 1, 0, 0, 0, 0, 0, 0 },
-	{ "h1, client-initiated, default reason", "cli",  "http/1.1", 0, 0, 1, 0, 0, 0, 0, 0 },
-	{ "h1, server-initiated, default reason", "cli",  "http/1.1", 0, 1, 1, 0, 0, 0, 0, 0 },
-	{ "h2, client-initiated, default reason", "cli",  "h2",       1, 0, 1, 0, 0, 0, 0, 0 },
-	{ "h2, server-initiated, default reason", "cli",  "h2",       1, 1, 1, 0, 0, 0, 0, 0 },
-	{ "h1, client-initiated, no status",	"cli",	   "http/1.1", 0, 0, REASON_NO_STATUS, 0, 0, 0, 0, 0 },
-	{ "h1, server-initiated, no status",	"cli",	   "http/1.1", 0, 1, REASON_NO_STATUS, 0, 0, 0, 0, 0 },
-	{ "h2, client-initiated, no status",	"cli",	   "h2",       1, 0, REASON_NO_STATUS, 0, 0, 0, 0, 0 },
-	{ "h2, server-initiated, no status",	"cli",	   "h2",       1, 1, REASON_NO_STATUS, 0, 0, 0, 0, 0 },
-	{ "h1, client-initiated, bad status",	"cli",	   "http/1.1", 0, 0, REASON_BAD_STATUS, 0, 0, 0, 0, 0 },
-	{ "h1, server-initiated, bad status",	"cli",	   "http/1.1", 0, 1, REASON_BAD_STATUS, 0, 0, 0, 0, 0 },
+					"http/1.1", 0, 1, 0, 0, STALL_CLOSE_FULL, 0, 0, 0, 0 },
+	{ "h1, client-initiated",		"cli",	   "http/1.1", 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+	{ "h1, server-initiated",		"cli",	   "http/1.1", 0, 1, 0, 0, 0, 0, 0, 0, 0 },
+	{ "h2, client-initiated",		"cli",	   "h2",       1, 0, 0, 0, 0, 0, 0, 0, 0 },
+	{ "h2, server-initiated",		"cli",	   "h2",       1, 1, 0, 0, 0, 0, 0, 0, 0 },
+	{ "h1, client-initiated, default reason", "cli",  "http/1.1", 0, 0, 1, 0, 0, 0, 0, 0, 0 },
+	{ "h1, server-initiated, default reason", "cli",  "http/1.1", 0, 1, 1, 0, 0, 0, 0, 0, 0 },
+	{ "h2, client-initiated, default reason", "cli",  "h2",       1, 0, 1, 0, 0, 0, 0, 0, 0 },
+	{ "h2, server-initiated, default reason", "cli",  "h2",       1, 1, 1, 0, 0, 0, 0, 0, 0 },
+	{ "h1, client-initiated, no status",	"cli",	   "http/1.1", 0, 0, REASON_NO_STATUS, 0, 0, 0, 0, 0, 0 },
+	{ "h1, server-initiated, no status",	"cli",	   "http/1.1", 0, 1, REASON_NO_STATUS, 0, 0, 0, 0, 0, 0 },
+	{ "h2, client-initiated, no status",	"cli",	   "h2",       1, 0, REASON_NO_STATUS, 0, 0, 0, 0, 0, 0 },
+	{ "h2, server-initiated, no status",	"cli",	   "h2",       1, 1, REASON_NO_STATUS, 0, 0, 0, 0, 0, 0 },
+	{ "h1, client-initiated, bad status",	"cli",	   "http/1.1", 0, 0, REASON_BAD_STATUS, 0, 0, 0, 0, 0, 0 },
+	{ "h1, server-initiated, bad status",	"cli",	   "http/1.1", 0, 1, REASON_BAD_STATUS, 0, 0, 0, 0, 0, 0 },
 #if defined(LWS_ROLE_H3)
 	/* ws over h3, RFC 9220: extended CONNECT on an h3 stream */
-	{ "h3, client-initiated",		"cli",	   "h3",       1, 0, 0, 0, 0, 0, 0, 0 },
-	{ "h3, server-initiated",		"cli",	   "h3",       1, 1, 0, 0, 0, 0, 0, 0 },
-	{ "h3, server refuses at established",	"cli",	   "h3",       1, 1, 1, 0, 0, 1, 0, 0 },
-	{ "h3, server drops the connection",	"cli",	   "h3",       1, 1, 0, 0, 0, 0, 1, 0 },
+	{ "h3, client-initiated",		"cli",	   "h3",       1, 0, 0, 0, 0, 0, 0, 0, 0 },
+	{ "h3, server-initiated",		"cli",	   "h3",       1, 1, 0, 0, 0, 0, 0, 0, 0 },
+	{ "h3, server refuses at established",	"cli",	   "h3",       1, 1, 1, 0, 0, 1, 0, 0, 0 },
+	{ "h3, server drops the connection",	"cli",	   "h3",       1, 1, 0, 0, 0, 0, 1, 0, 0 },
 #if defined(LWS_WITH_SYS_FAULT_INJECTION)
 	/*
 	 * The client's QUIC goes unanswered, so after its grace it falls back
 	 * to ws over h2 (RFC 8441), still asking for its ws protocol
 	 */
-	{ "h3 falling back to h2, client-initiated", "cli", "h3",   1, 0, 0, 0, 0, 0, 0, 1 },
+	{ "h3 falling back to h2, client-initiated", "cli", "h3",   1, 0, 0, 0, 0, 0, 0, 1, 0 },
 	{ "h3 falling back to h2, server drops the connection", "cli", "h3",
-							1, 1, 0, 0, 0, 0, 1, 1 },
+							1, 1, 0, 0, 0, 0, 1, 1, 0 },
 #endif
 #endif
-	{ "h1, server refuses at established",	"cli",	   "http/1.1", 0, 1, 1, 0, 0, 1, 0, 0 },
-	{ "h2, server refuses at established",	"cli",	   "h2",       1, 1, 1, 0, 0, 1, 0, 0 },
-	{ "h1, server drops the connection",	"cli",	   "http/1.1", 0, 1, 0, 0, 0, 0, 1, 0 },
-	{ "h1 via http CONNECT proxy",		"cli-hp",  "http/1.1", 0, 0, 0, 0, 0, 0, 0, 0 },
-	{ "h1 via socks5, no auth",		"cli-s5",  "http/1.1", 0, 0, 0, 0, 0, 0, 0, 0 },
-	{ "h1 via socks5, username/password",	"cli-s5a", "http/1.1", 0, 0, 0, 0, 0, 0, 0, 0 },
-	{ "h1, pmd, server closes mid-message",	"cli-pmd", "http/1.1", 0, 1, 0, 1, 0, 0, 0, 0 },
+	{ "h1, client-initiated, server sends more first", "cli", "http/1.1",
+							0, 0, 0, 0, 0, 0, 0, 0, 1 },
+	{ "h1, server-initiated, client sends more first", "cli", "http/1.1",
+							0, 1, 0, 0, 0, 0, 0, 0, 1 },
+	{ "h2, client-initiated, server sends more first", "cli", "h2",
+							1, 0, 0, 0, 0, 0, 0, 0, 1 },
+	{ "h2, server-initiated, client sends more first", "cli", "h2",
+							1, 1, 0, 0, 0, 0, 0, 0, 1 },
+#if defined(LWS_ROLE_H3)
+	{ "h3, client-initiated, server sends more first", "cli", "h3",
+							1, 0, 0, 0, 0, 0, 0, 0, 1 },
+	{ "h3, server-initiated, client sends more first", "cli", "h3",
+							1, 1, 0, 0, 0, 0, 0, 0, 1 },
+#endif
+	{ "h1, pmd, server-initiated, client sends more first", "cli-pmd",
+					"http/1.1",	0, 1, 0, 0, 0, 0, 0, 0, 1 },
+	{ "h1, server refuses at established",	"cli",	   "http/1.1", 0, 1, 1, 0, 0, 1, 0, 0, 0 },
+	{ "h2, server refuses at established",	"cli",	   "h2",       1, 1, 1, 0, 0, 1, 0, 0, 0 },
+	{ "h1, server drops the connection",	"cli",	   "http/1.1", 0, 1, 0, 0, 0, 0, 1, 0, 0 },
+	{ "h1 via http CONNECT proxy",		"cli-hp",  "http/1.1", 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+	{ "h1 via socks5, no auth",		"cli-s5",  "http/1.1", 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+	{ "h1 via socks5, username/password",	"cli-s5a", "http/1.1", 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+	{ "h1, pmd, server closes mid-message",	"cli-pmd", "http/1.1", 0, 1, 0, 1, 0, 0, 0, 0, 0 },
 };
 
 #define CLI_CODE	LWS_CLOSE_STATUS_GOINGAWAY	/* 1001 */
@@ -234,6 +257,14 @@ static const struct leg legs[] = {
 
 /* the compressible message the pmd leg's client sends */
 #define PMD_MSG_LEN	(16 * 1024)
+
+/*
+ * What the hold legs send before the answer, a message per writeable: each is
+ * more than goes out at once, but small enough for one h2 frame, and all of
+ * them together fit the window an h3 stream starts with
+ */
+#define HOLD_MSGS	16
+#define HOLD_MSG_LEN	(8 * 1024)
 
 /*
  * The stall legs.  The server fills the connection until its socket has
@@ -290,7 +321,8 @@ static lws_usec_t leg_start, stall_started, last_fill, stall_cpu;
 
 /* per-leg state */
 static int cli_closed, srv_closed, peer_close_seen, peer_close_ok, ack_seen,
-	   ack_ok, sent_close, sent_msg, cli_sent, stall_stage, srv_close_flushes;
+	   ack_ok, sent_close, sent_msg, cli_sent, stall_stage, srv_close_flushes,
+	   hold_sent, hold_done;
 static size_t cli_rx, srv_filled;
 
 static void
@@ -730,6 +762,55 @@ srv_stall_close(struct lws *wsi)
 	return -1;
 }
 
+/* the peer sent a Close: in a hold leg we are not done yet */
+static void
+peer_close(struct lws *wsi, void *in, size_t len, int code, const char *reason)
+{
+	peer_close_seen = 1;
+	peer_close_ok = close_matches(in, len, code, reason);
+	if (legs[cur].hold)
+		/* and our writeable comes without asking for it */
+		lws_ws_hold_close_answer(wsi, 1);
+}
+
+static int
+hold_writeable(struct lws *wsi)
+{
+	uint8_t *buf;
+	int n;
+
+	if (hold_sent == HOLD_MSGS) {
+		hold_done = 1;
+		lwsl_user("%s: sent all, now the answer\n", __func__);
+		lws_ws_hold_close_answer(wsi, 0);
+
+		return 0;
+	}
+
+	buf = bulk_alloc(HOLD_MSG_LEN);
+	if (!buf)
+		return -1;
+	n = lws_write(wsi, buf + LWS_PRE, HOLD_MSG_LEN, LWS_WRITE_BINARY);
+	free(buf);
+	if (n < 0) {
+		fail_leg("could not write while holding the answer");
+		return -1;
+	}
+	hold_sent++;
+	lws_callback_on_writable(wsi);
+
+	return 0;
+}
+
+static void
+peer_close_ack(void *in, size_t len, int code, const char *reason)
+{
+	ack_seen = 1;
+	ack_ok = close_matches(in, len, code, reason);
+	if (legs[cur].hold && !hold_done)
+		fail_leg("answered while the answer was held");
+}
+
 static int
 callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 	     void *user, void *in, size_t len)
@@ -792,6 +873,9 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 		return -1;
 
 	case LWS_CALLBACK_SERVER_WRITEABLE:
+		if (legs[cur].hold && !legs[cur].server_initiates &&
+		    peer_close_seen)
+			return hold_writeable(wsi);
 		if (legs[cur].stall == STALL_TX_DRAIN)
 			return srv_stall_send(wsi);
 		if (legs[cur].stall)
@@ -822,15 +906,13 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 			fail_leg("server saw a peer close it initiated");
 			return -1;
 		}
-		peer_close_seen = 1;
-		peer_close_ok = close_matches(in, len, CLI_CODE, CLI_REASON);
+		peer_close(wsi, in, len, CLI_CODE, CLI_REASON);
 		break;
 
 	case LWS_CALLBACK_WS_PEER_CLOSE_ACK:
 		lwsl_user("%s: server: client answered our close, %d bytes\n",
 			  __func__, (int)len);
-		ack_seen = 1;
-		ack_ok = close_matches(in, len, SRV_CODE, SRV_REASON);
+		peer_close_ack(in, len, SRV_CODE, SRV_REASON);
 		break;
 
 	case LWS_CALLBACK_CLOSED:
@@ -881,6 +963,9 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 		break;
 
 	case LWS_CALLBACK_CLIENT_WRITEABLE:
+		if (legs[cur].hold && legs[cur].server_initiates &&
+		    peer_close_seen)
+			return hold_writeable(wsi);
 		if (legs[cur].stall) {
 			uint8_t *buf;
 			int n;
@@ -930,15 +1015,13 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 			fail_leg("client saw a peer close it initiated");
 			return -1;
 		}
-		peer_close_seen = 1;
-		peer_close_ok = close_matches(in, len, SRV_CODE, SRV_REASON);
+		peer_close(wsi, in, len, SRV_CODE, SRV_REASON);
 		break;
 
 	case LWS_CALLBACK_WS_PEER_CLOSE_ACK:
 		lwsl_user("%s: client: server answered our close, %d bytes\n",
 			  __func__, (int)len);
-		ack_seen = 1;
-		ack_ok = close_matches(in, len, CLI_CODE, CLI_REASON);
+		peer_close_ack(in, len, CLI_CODE, CLI_REASON);
 		break;
 
 	case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
@@ -1041,7 +1124,7 @@ start_leg(lws_sorted_usec_list_t *sul)
 
 	cli_closed = srv_closed = peer_close_seen = peer_close_ok =
 			ack_seen = ack_ok = sent_close = sent_msg = cli_sent = stall_stage =
-			srv_close_flushes = 0;
+			srv_close_flushes = hold_sent = hold_done = 0;
 	cli_rx = srv_filled = 0;
 	srv_wsi = cli_wsi = NULL;
 	leg_start = lws_now_usecs();

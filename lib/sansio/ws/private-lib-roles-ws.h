@@ -138,6 +138,7 @@ struct _lws_websocket_related {
 	unsigned int send_check_ping:1;
 	unsigned int first_fragment:1;
 	unsigned int close_no_status:1; /* the close we send is empty */
+	unsigned int hold_close_answer:1; /* the app sends more before it */
 #if !defined(LWS_WITHOUT_EXTENSIONS)
 	unsigned int extension_data_pending:1;
 	unsigned int rx_draining_ext:1;
@@ -222,6 +223,10 @@ lws_ws_peer_close_answerable(struct lws *wsi);
 
 int
 lws_ws_answer_peer_close(struct lws *wsi, const uint8_t *pp, size_t len);
+
+/* the peer's CLOSE came, and the app goes on sending before we answer it */
+int
+lws_ws_close_answer_held(struct lws *wsi);
 
 #if defined(LWS_ROLE_H2) || defined(LWS_ROLE_QUIC)
 int

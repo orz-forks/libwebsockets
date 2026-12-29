@@ -534,9 +534,11 @@ enum lws_callback_reasons {
 	 * data.
 	 * If you return 0 lws will echo the close and then close the
 	 * connection.  If you return nonzero lws will just close the
-	 * connection.  This does not come for a Close with a code that may
-	 * not be in one: that is a protocol error, which lws answers with
-	 * LWS_CLOSE_STATUS_PROTOCOL_ERR before it closes the connection. */
+	 * connection.  To send what you still have before the echo, see
+	 * lws_ws_hold_close_answer().  This does not come for a Close with a
+	 * code that may not be in one: that is a protocol error, which lws
+	 * answers with LWS_CLOSE_STATUS_PROTOCOL_ERR before it closes the
+	 * connection. */
 
 	LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION			= 20,
 	/**< called when the handshake has

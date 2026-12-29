@@ -63,7 +63,8 @@ lws_ws_proxy_est_cb(lws_sorted_usec_list_t *sul)
  * 5.5.1), either role.  The answer is kept where a close we start keeps
  * its payload, not with a pong the peer may still be owed.  Nothing the
  * peer sends after its CLOSE means anything, so we stop reading, and give
- * the answer as long to go out as a close we start gets.
+ * the answer as long to go out as a close we start gets, from when the app
+ * no longer holds it.
  *
  * Returns nonzero if the connection should just be closed.
  */
@@ -107,10 +108,34 @@ lws_ws_answer_peer_close(struct lws *wsi, const uint8_t *pp, size_t len)
 
 	__lws_io_want_read(wsi, 0);
 	lws_wsi_event(wsi, LWS_WSIEV_WS_PEER_CLOSE);
-	lws_set_timeout(wsi, PENDING_TIMEOUT_CLOSE_SEND, 5);
+	if (wsi->ws->hold_close_answer)
+		/* we read no PONG from now on, so the lack of one says nothing */
+		lws_sul_cancel(&wsi->sul_validity);
+	else
+		lws_set_timeout(wsi, PENDING_TIMEOUT_CLOSE_SEND, 5);
 	lws_callback_on_writable(wsi);
 
 	return 0;
+}
+
+int
+lws_ws_close_answer_held(struct lws *wsi)
+{
+	return lwsi_close(wsi) == LCS_RETURNED_CLOSE &&
+	       wsi->ws->hold_close_answer;
+}
+
+void
+lws_ws_hold_close_answer(struct lws *wsi, int hold)
+{
+	assert(lwsi_role_ws(wsi));
+
+	wsi->ws->hold_close_answer = !!hold;
+	if (hold || lwsi_close(wsi) != LCS_RETURNED_CLOSE)
+		return;
+
+	lws_set_timeout(wsi, PENDING_TIMEOUT_CLOSE_SEND, 5);
+	lws_callback_on_writable(wsi);
 }
 
 #if defined(LWS_ROLE_H2) || defined(LWS_ROLE_QUIC)
@@ -119,8 +144,9 @@ lws_ws_answer_peer_close(struct lws *wsi, const uint8_t *pp, size_t len)
  * h3) has its turn to write in the connection's walk of its streams.  What
  * the ws role itself owes the peer goes before the app hears it may write:
  * the close we started, a validity ping, a pong owed for a ping that came
- * before any close of the peer's, then our answer to the peer's close, after
- * which the stream is done with (its end of stream goes with the answer).
+ * before any close of the peer's, then our answer to the peer's close, unless
+ * the app holds it to send more.  After the answer the stream is done with (its
+ * end of stream goes with it).
  *
  * Returns 0 if nothing was owed, so the app gets the writeable; 1 if the
  * stream's turn is over, w maybe closed; -1 if the connection must close.
@@ -187,7 +213,8 @@ lws_ws_mux_child_pollout(struct lws *w)
 		return 1;
 	}
 
-	if (lwsi_close(w) == LCS_RETURNED_CLOSE) {
+	if (lwsi_close(w) == LCS_RETURNED_CLOSE &&
+	    !lws_ws_close_answer_held(w)) {
 		/*
 		 * our answer to his CLOSE, his own payload, which
 		 * lws_ws_answer_peer_close() kept where our own close
@@ -1413,12 +1440,14 @@ rops_rx_policy_ws(struct lws *wsi, int *flags, size_t *max)
 	 *    nothing meanwhile, what was read would only be parked
 	 *
 	 * We stopped caring about anything except control frames: tx
-	 * draining is defeated.
+	 * draining is defeated, unless the app holds our answer to the
+	 * peer's CLOSE to finish its messages.
 	 */
 	switch (lwsi_close(wsi)) {
 	case LCS_RETURNED_CLOSE:
 	case LCS_WAITING_TO_SEND_CLOSE:
-		lws_remove_wsi_from_tx_draining_ext_list(wsi);
+		if (!lws_ws_close_answer_held(wsi))
+			lws_remove_wsi_from_tx_draining_ext_list(wsi);
 		/* fallthru */
 	case LCS_FLUSHING_BEFORE_CLOSE:
 	case LCS_CLOSE_WHEN_FLUSHED:
@@ -1589,10 +1618,12 @@ rops_handle_POLLOUT_ws(struct lws *wsi)
 	/*
 	 * 3c: our answer to the peer's close, with its own payload, which
 	 * lws_ws_answer_peer_close() put where our own close would be.  After
-	 * it, we are done.
+	 * it, we are done.  Only while the app holds it do more data frags go,
+	 * the tx ext's below and the user callback's.
 	 */
 
-	if (lwsi_close(wsi) == LCS_RETURNED_CLOSE) {
+	if (lwsi_close(wsi) == LCS_RETURNED_CLOSE &&
+	    !lws_ws_close_answer_held(wsi)) {
 		lws_write(wsi, &wsi->ws->ping_payload_buf[LWS_PRE],
 			  wsi->ws->close_in_ping_buffer_len, LWS_WRITE_CLOSE);
 
@@ -1620,14 +1651,8 @@ rops_handle_POLLOUT_ws(struct lws *wsi)
 		return LWS_HP_RET_BAIL_OK;
 	}
 
-	/* Priority 4: if we are closing, not allowed to send more data frags
-	 *	       which means user callback or tx ext flush banned now
-	 */
-	if (lwsi_close(wsi) == LCS_RETURNED_CLOSE)
-		return LWS_HP_RET_USER_SERVICE;
-
 #if !defined(LWS_WITHOUT_EXTENSIONS)
-	/* Priority 5: Tx path extension with more to send
+	/* Priority 4: Tx path extension with more to send
 	 *
 	 *	       These are handled as new fragments each time around
 	 *	       So while we must block new writeable callback to enforce
@@ -1649,7 +1674,7 @@ rops_handle_POLLOUT_ws(struct lws *wsi)
 		return LWS_HP_RET_BAIL_OK;
 	}
 
-	/* Priority 6: extensions
+	/* Priority 5: extensions
 	 */
 	if (!wsi->ws->extension_data_pending && !wsi->ws->tx_draining_ext) {
 		lwsl_ext("%s: !wsi->ws->extension_data_pending\n", __func__);

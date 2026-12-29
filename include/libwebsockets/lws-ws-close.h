@@ -124,4 +124,26 @@ LWS_VISIBLE LWS_EXTERN void
 lws_close_reason(struct lws *wsi, enum lws_close_status status,
 		 unsigned char *buf, size_t len);
 
+/**
+ * lws_ws_hold_close_answer - Finish sending before the peer's Close is answered
+ *
+ * lws answers a Close packet from the peer as soon as it can write, and no
+ * message can go after that.  If you have more to send, or a big message just
+ * written that a slow peer needs time for, call this with \p hold 1 from
+ * LWS_CALLBACK_WS_PEER_INITIATED_CLOSE and return 0.  You then get your
+ * writeable callbacks as before, the first one without asking for it, and can
+ * lws_write() from them.  Once done, call this with \p hold 0 to have lws
+ * answer.  Returning nonzero closes the connection without an answer.
+ *
+ * Nothing the peer sends meanwhile is read, so the connection's validity is no
+ * longer checked either.  lws gives its answer a few seconds to go out, but does
+ * not limit how long you hold it: a peer that reads nothing can make that
+ * forever, unless you use lws_set_timeout().
+ *
+ * \param wsi:	The websocket connection whose peer sent a Close
+ * \param hold:	1 to have lws wait with the answer, 0 to have it answer
+ */
+LWS_VISIBLE LWS_EXTERN void
+lws_ws_hold_close_answer(struct lws *wsi, int hold);
+
 ///@}

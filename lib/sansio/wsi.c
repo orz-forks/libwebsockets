@@ -2866,6 +2866,14 @@ lws_wsi_mux_goaway(struct lws *nwsi, uint64_t refused_sid)
 int lws_wsi_mux_apply_queue(struct lws *wsi) {
 	/* we have a transaction queue that wants to pipeline */
 
+	if (wsi->close_decided)
+		/*
+		 * Eg, the app gave the connection up just before it was ready:
+		 * it closes next, and streams on it with it.  Those that stay
+		 * queued can go elsewhere, see lws_client_given_up().
+		 */
+		return 0;
+
 	lws_context_lock(wsi->a.context, __func__); /* -------------- cx { */
 	lws_vhost_lock(wsi->a.vhost);
 

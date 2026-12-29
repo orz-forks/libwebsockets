@@ -1092,10 +1092,8 @@ int
 lws_h1_client_body_done_check(struct lws *wsi);
 void
 lws_client_conn_over(struct lws *wsi);
-#if defined(LWS_ROLE_H3)
 void
-lws_client_quic_given_up(struct lws *wsi);
-#endif
+lws_client_given_up(struct lws *wsi);
 #endif
 
 int

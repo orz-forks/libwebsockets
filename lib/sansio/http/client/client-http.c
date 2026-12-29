@@ -1730,6 +1730,7 @@ lws_client_restart_queued(struct lws *wsi, char pipeline)
 #else
 					   NULL;
 #endif
+	lws_usec_t us = 1;
 
 	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 			lws_dll2_get_head(&wsi->dll2_cli_txn_queue_owner)) {
@@ -1754,8 +1755,14 @@ lws_client_restart_queued(struct lws *wsi, char pipeline)
 			 */
 			continue;
 
+		/*
+		 * In the order they came, while suls due at the same time run
+		 * in the reverse one.  The first makes the connection that the
+		 * others share: if that was a later one each time, and given up
+		 * too, the first could wait for ever.
+		 */
 		lws_sul_schedule(ww->a.context, ww->tsi, &ww->sul_timeout,
-				 lws_client_restart_dequeued, 1);
+				 lws_client_restart_dequeued, us++);
 	} lws_end_foreach_dll_safe(d, d1);
 }
 
@@ -1774,24 +1781,35 @@ lws_client_conn_over(struct lws *wsi)
 	lws_vhost_unlock(wsi->a.vhost);
 }
 
-#if defined(LWS_ROLE_H3)
 /*
- * The app closes the connection, maybe while quic is still connecting it.  That
- * is no failure of quic: there is nothing to go on with over tcp, nor a reason
- * to forget that the server has h3.  It counts for the h3 grace, though.
+ * The app closes the client connection, maybe before it is up: those queued on
+ * it look for another to share.  Not so if the connection failed: with a server
+ * that can't be reached, they would wait for one timeout after another.
  */
 void
-lws_client_quic_given_up(struct lws *wsi)
+lws_client_given_up(struct lws *wsi)
 {
-	if (!wsi->tried_quic || strcmp(wsi->role_ops->name, "quic"))
-		/* it is not on quic, or is up */
-		return;
+#if defined(LWS_ROLE_H3)
+	if (wsi->tried_quic && !strcmp(wsi->role_ops->name, "quic")) {
+		/*
+		 * Quic is still connecting it.  That is no failure of quic:
+		 * there is nothing to go on with over tcp, nor a reason to
+		 * forget that the server has h3.  It counts for the h3 grace,
+		 * though.
+		 */
+		lws_client_quic_attempt_given_up(wsi);
+		wsi->tried_quic = 0;
+		lws_client_conn_over(wsi);
 
-	lws_client_quic_attempt_given_up(wsi);
-	wsi->tried_quic = 0;
-	lws_client_conn_over(wsi);
-}
+		return;
+	}
 #endif
+
+	/* only a connection that others can find has any queued on it */
+	if (lwsi_role_http(wsi) &&
+	    !lws_dll2_is_detached(&wsi->dll_cli_active_conns))
+		lws_client_conn_over(wsi);
+}
 
 /*
  * Returns LWS_HPI_RET_HANDLED, or when the response ended the wsi's part in

@@ -60,6 +60,12 @@ previous child has finished.
 The process of moving the SSL context and fd etc between the queued wsi continues
 until the queue is all handled.
 
+If the app closes the leader, with `lws_set_timeout(wsi, PENDING_TIMEOUT_USER_OK, ...)`
+or by returning nonzero from `LWS_CALLBACK_TIMER`, what is queued on it looks for
+another connection to share, or the first of them makes one.  If the connection fails,
+they are closed with it: were they to try one after the other, each could have to wait
+until the connect times out.
+
 ### several h1 connections side by side
 
 So a response that takes long holds up everything queued behind it, and one that

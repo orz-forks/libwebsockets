@@ -1030,6 +1030,17 @@ just_kill_connection:
 			lws_buflist_destroy_all_segments(&wsi->buflist);
 			lws_dll2_remove(&wsi->dll_buflist);
 
+			/*
+			 * CLOSED_HTTP only comes with the peer's FIN, or the
+			 * timeout: an app still busy with the transaction that
+			 * the close cut off need not wait for that
+			 */
+			if (lwsi_role_http(wsi) && lwsi_role_server(wsi) &&
+			    !wsi->internal && wsi->a.protocol)
+				wsi->a.protocol->callback(wsi,
+						LWS_CALLBACK_CLOSING_HTTP,
+						wsi->user_space, NULL, 0);
+
 			return LWS_HPI_RET_CLOSING;
 		}
 #endif

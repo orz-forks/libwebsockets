@@ -1112,6 +1112,16 @@ enum lws_callback_reasons {
 	 * only comes while you can still send messages: once the closing
 	 * handshake has begun, lws limits its time itself. */
 
+	LWS_CALLBACK_CLOSING_HTTP					= 224,
+	/**< An HTTP server connection is closed, but lws waits for the peer to
+	 * end its side as well before it closes the socket, so that nothing
+	 * already sent is lost.  Nothing more can be sent or will be received.
+	 * LWS_CALLBACK_CLOSED_HTTP comes when the peer has, or after the
+	 * context's timeout_secs.  Tell whoever is still busy with a request
+	 * of the connection from here if they should not wait for that.  It
+	 * does not come if the socket is closed at once, eg, because the
+	 * connection was lost.  The return value is ignored. */
+
 	/****** add new things just above ---^ ******/
 
 	LWS_CALLBACK_USER = 1000,

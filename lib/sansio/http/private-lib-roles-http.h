@@ -279,6 +279,18 @@ lws_pt_next_ah(struct allocated_headers *ah)
 }
 
 /*
+ * wsi is going, and gave back the ah it had: no other may say it is wsi's.
+ * Each transaction in progress has one, so looking at them all is only for
+ * builds with assert().
+ */
+#if !defined(NDEBUG)
+void
+lws_ah_assert_none(struct lws *wsi);
+#else
+#define lws_ah_assert_none(_wsi)
+#endif
+
+/*
  * The fragment after n in its header's chain, or 0 at the end of it.
  *
  * Every link is made from a fragment to one taken after it (a continuation

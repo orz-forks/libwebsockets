@@ -2511,6 +2511,8 @@ void lws_wsi_mux_sibling_disconnect(struct lws *wsi) {
 #if defined(LWS_ROLE_H2)
 	if (wsi->mux.parent_wsi->h2.h2n)
 		lws_h2_sid_remove(wsi->mux.parent_wsi, wsi);
+	/* it still goes, but if wsi joins another connection it isn't for that */
+	wsi->h2.pps_window = NULL;
 #endif
 	lwsl_wsi_debug(wsi, " disentangled from mux parent %s",
 		       lws_wsi_tag(wsi->mux.parent_wsi));

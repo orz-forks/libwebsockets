@@ -345,24 +345,18 @@ lws_wsi_mux_from_id(struct lws *nwsi, unsigned int sid)
 static int
 lws_h2_pps_window_update(struct lws *wsi, unsigned int sid, unsigned int credit)
 {
-	struct lws *nwsi = lws_get_network_wsi(wsi);
 	struct lws_h2_protocol_send *pps;
 
-	if (nwsi && nwsi->h2.h2n)
-		lws_start_foreach_dll(struct lws_dll2 *, d,
-				      lws_dll2_get_head(&nwsi->h2.h2n->pps_owner)) {
-			pps = lws_container_of(d, struct lws_h2_protocol_send,
-					       list);
+	assert(!sid || sid == (unsigned int)wsi->mux.my_sid);
 
-			/* a window can't be more than 2^31 - 1 (RFC9113 6.9.1) */
+	pps = (sid ? wsi : lws_get_network_wsi(wsi))->h2.pps_window;
 
-			if (pps->type == LWS_H2_PPS_UPDATE_WINDOW &&
-			    pps->u.update_window.sid == sid &&
-			    credit <= 0x7fffffffu - pps->u.update_window.credit) {
-				pps->u.update_window.credit += credit;
-				return 0;
-			}
-		} lws_end_foreach_dll(d);
+	/* a window can't be more than 2^31 - 1 (RFC9113 6.9.1) */
+
+	if (pps && credit <= 0x7fffffffu - pps->u.update_window.credit) {
+		pps->u.update_window.credit += credit;
+		return 0;
+	}
 
 	pps = lws_h2_new_pps(LWS_H2_PPS_UPDATE_WINDOW);
 	if (!pps)
@@ -804,6 +798,8 @@ lws_pps_schedule(struct lws *wsi, struct lws_h2_protocol_send *pps)
 	}
 
 	lws_dll2_add_head(&pps->list, &h2n->pps_owner);
+	if (pps->type == LWS_H2_PPS_UPDATE_WINDOW)
+		(pps->u.update_window.sid ? wsi : nwsi)->h2.pps_window = pps;
 	lws_rx_flow_control(wsi, LWS_RXFLOW_REASON_APPLIES_DISABLE |
 				 LWS_RXFLOW_REASON_H2_PPS_PENDING);
 
@@ -1411,6 +1407,7 @@ lws_h2_pps_tx(struct lws *wsi, uint8_t *buf, size_t max,
 	unsigned int sid = LWS_H2_STREAM_ID_MASTER;
 	int n, m = 0, flags = 0, type;
 	struct lws_dll2 *d;
+	struct lws *w;
 
 	*ppps = NULL;
 	if (!h2n)
@@ -1538,6 +1535,12 @@ lws_h2_pps_tx(struct lws *wsi, uint8_t *buf, size_t max,
 			    (int)pps->u.update_window.credit);
 		type = LWS_H2_FRAME_TYPE_WINDOW_UPDATE;
 		sid = pps->u.update_window.sid;
+
+		/* it goes with the credit it has now.  The stream may be gone */
+		w = sid ? lws_wsi_mux_from_id(wsi, sid) : wsi;
+		if (w && w->h2.pps_window == pps)
+			w->h2.pps_window = NULL;
+
 		q = p;
 		*q++ = (uint8_t)((pps->u.update_window.credit >> 24) & 0x7f); /* 31b */
 		*q++ = (uint8_t)(pps->u.update_window.credit >> 16);

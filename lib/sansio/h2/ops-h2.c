@@ -805,25 +805,10 @@ rops_tx_credit_h2(struct lws *wsi, char peer_to_us, int add)
 static int
 rops_destroy_role_h2(struct lws *wsi)
 {
-	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
-	struct allocated_headers *ah;
-
 	/* we may not have an ah, but may be on the waiting list... */
 	lwsl_info("%s: %s: ah det due to close\n", __func__, lws_wsi_tag(wsi));
 	__lws_header_table_detach(wsi, 0);
-
-	ah = lws_pt_first_ah(&pt->http.ah_owner);
-
-	while (ah) {
-		if (ah->in_use && ah->wsi == wsi) {
-			lwsl_err("%s: ah leak: %s\n", __func__, lws_wsi_tag(wsi));
-			ah->in_use = 0;
-			ah->wsi = NULL;
-			pt->http.ah_count_in_use--;
-			break;
-		}
-		ah = lws_pt_next_ah(ah);
-	}
+	lws_ah_assert_none(wsi);
 
 #if defined(LWS_WITH_HTTP_STREAM_COMPRESSION)
 	lws_http_compression_destroy(wsi);
@@ -996,6 +981,7 @@ rops_close_kill_connection_h2(struct lws *wsi, enum lws_close_status reason)
 			lws_free(lws_container_of(d,
 					struct lws_h2_protocol_send, list));
 		}
+		wsi->h2.pps_window = NULL;
 	}
 
 	/*
@@ -1032,10 +1018,17 @@ rops_close_kill_connection_h2(struct lws *wsi, enum lws_close_status reason)
 		    lws_h2_hpack_sink_start(wsi->mux.parent_wsi))
 			lwsl_wsi_info(wsi, "no sink, connection failing");
 
-		if (wsi->mux.parent_wsi->h2.h2n &&
-		    wsi->mux.parent_wsi->h2.h2n->swsi == wsi) {
+		if (h2n && h2n->swsi == wsi)
+			h2n->swsi = NULL;
+
+		if (h2n && wsi->mux.my_sid == 1) {
 			struct lws *nwsi = wsi->mux.parent_wsi;
-			wsi->mux.parent_wsi->h2.h2n->swsi = NULL;
+
+			/*
+			 * If it went without having sent its headers, those
+			 * that wait for them to go first need not any more
+			 * (rops_perform_user_POLLOUT_h2())
+			 */
 			lws_start_foreach_dll(struct lws_dll2 *, d,
 					lws_dll2_get_head(&nwsi->mux.child_list_owner)) {
 				struct lws *sibling = lws_container_of(d,

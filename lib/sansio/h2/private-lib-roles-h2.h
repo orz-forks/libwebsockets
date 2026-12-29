@@ -390,6 +390,9 @@ struct _lws_h2_related {
 
 	struct lws_h2_netconn	*h2n; /* malloc'd for root net conn */
 
+	/* the WINDOW_UPDATE for us in h2n->pps_owner, more credit goes on it */
+	struct lws_h2_protocol_send *pps_window;
+
 	/*
 	 * A status page on a stream goes out as two frames, HEADERS then
 	 * DATA, and the second may not fit the writeability that took the

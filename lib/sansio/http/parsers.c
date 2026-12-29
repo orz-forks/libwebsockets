@@ -475,6 +475,20 @@ bail:
 	return LWS_AH_ATTACH_WAITING;
 }
 
+#if !defined(NDEBUG)
+void
+lws_ah_assert_none(struct lws *wsi)
+{
+	struct allocated_headers *ah = lws_pt_first_ah(
+			&wsi->a.context->pt[(int)wsi->tsi].http.ah_owner);
+
+	while (ah) {
+		assert(!ah->in_use || ah->wsi != wsi);
+		ah = lws_pt_next_ah(ah);
+	}
+}
+#endif
+
 /*
  * The caller holds the context lock and then the pt lock, in that order: the
  * peer ah accounting takes the context lock, and the reset's autoservice can

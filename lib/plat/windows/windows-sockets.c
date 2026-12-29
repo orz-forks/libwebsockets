@@ -44,7 +44,21 @@
 int
 lws_plat_tx_choked(struct lws *wsi)
 {
-	return (int)wsi->io->sock_send_blocking;
+	struct timeval tv = { 0, 0 };
+	fd_set writefds;
+
+	if (wsi->io->sock_send_blocking)
+		return 1;
+
+	/*
+	 * That is only known once a send was refused.  Whoever waits for
+	 * POLLOUT before each send never sees one: ask the socket too
+	 */
+	FD_ZERO(&writefds);
+	FD_SET(wsi->io->desc.sockfd, &writefds);
+
+	return !select(((int)wsi->io->desc.sockfd) + 1, NULL, &writefds, NULL,
+		       &tv);
 }
 
 int

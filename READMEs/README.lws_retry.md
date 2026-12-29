@@ -62,6 +62,13 @@ kind on the connection.  `.secs_since_valid_hangup` specifies how long lws
 will allow the connection to go without a confirmation of validity before
 simply hanging up on it.
 
+On a slow link the PING of a ws connection may wait for longer than that behind
+the messages sent before it.  So once the PING is due, a full socket that gets
+room again also proves validity, since the peer has to have taken something for
+that, and lws hangs up only when `.secs_since_valid_hangup` has passed since it
+had room last.  This is for ws connections with a socket of their own, not for ws
+streams on an h2 or h3 connection.
+
 ## Defaults
 
 The context defaults to having a 5m valid ping interval and 5m10s hangup interval,

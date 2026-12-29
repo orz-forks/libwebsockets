@@ -138,6 +138,64 @@ lws_ws_hold_close_answer(struct lws *wsi, int hold)
 	lws_callback_on_writable(wsi);
 }
 
+/*
+ * Our validity ping waits behind all that was sent before it, and on a slow
+ * link that takes longer than the hangup allows, though the peer is there and
+ * takes what we send.  A full socket only gets room when the peer took
+ * something, so that is as good as a pong.
+ *
+ * That a socket takes what we send is not: until it is full, it also does for
+ * a peer that is gone.  So once the ping is due, look if the socket is full
+ * whenever we come to wait for it.  If it is, the hangup time counts from when
+ * it had room last: a peer that reads slowly makes room in big steps, that may
+ * take longer than what is left for the pong.
+ *
+ * This is about a ws connection with a socket of its own.  One over h2 or h3
+ * shares it with other streams, whose progress says nothing about it.
+ */
+static void
+lws_ws_ping_await_room(struct lws *wsi)
+{
+	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
+	lws_usec_t due;
+
+	if (!wsi->validity_hup || !wsi->ws || wsi->ws->ping_awaits_room ||
+	    wsi->mux_substream ||
+	    lws_dll2_is_detached(&wsi->sul_validity.list) ||
+	    !lws_io_tx_choked(wsi))
+		return;
+
+	wsi->ws->ping_awaits_room = 1;
+
+	due = wsi->ws->us_tx_room +
+	      (lws_usec_t)wsi->retry_policy->secs_since_valid_hangup *
+							LWS_US_PER_SEC;
+	if (due <= wsi->sul_validity.us)
+		return;
+
+	lws_pt_lock(pt, __func__);
+	__lws_sul_insert_us(pt, !!wsi->conn_validity_wakesuspend,
+			    &wsi->sul_validity, due - lws_wsi_now(wsi));
+	lws_pt_unlock(pt);
+}
+
+void
+lws_ws_tx_room(struct lws *wsi)
+{
+	if (!wsi->ws)
+		return;
+
+	wsi->ws->us_tx_room = lws_wsi_now(wsi);
+
+	if (!wsi->ws->ping_awaits_room)
+		return;
+
+	wsi->ws->ping_awaits_room = 0;
+	/* it was stopped if the app holds our answer to the peer's close */
+	if (!lws_dll2_is_detached(&wsi->sul_validity.list))
+		_lws_validity_confirmed_role(wsi);
+}
+
 #if defined(LWS_ROLE_H2) || defined(LWS_ROLE_QUIC)
 /*
  * A ws stream carried on a mux connection (RFC 8441 over h2, RFC 9220 over
@@ -2354,6 +2412,8 @@ rops_callback_on_writable_ws(struct lws *wsi)
 			return 1;
 	}
 #endif
+	lws_ws_ping_await_room(wsi);
+
 	return 0;
 }
 

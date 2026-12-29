@@ -3082,14 +3082,6 @@ lws_validity_cb(lws_sorted_usec_list_t *sul)
 		return;
 	}
 
-	/* schedule a protocol-dependent ping */
-
-	lwsl_wsi_info(wsi, "scheduling validity check");
-
-	if (lws_rops_fidx(wsi->role_ops, LWS_ROPS_issue_keepalive))
-		lws_rops_func_fidx(wsi->role_ops, LWS_ROPS_issue_keepalive).
-							issue_keepalive(wsi, 0);
-
 	/*
 	 * We arrange to come back here after the additional ping to hangup time
 	 * and do the hangup, unless we get validated (by, eg, a PONG) and
@@ -3103,6 +3095,17 @@ lws_validity_cb(lws_sorted_usec_list_t *sul)
 			    &wsi->sul_validity,
 			    ((uint64_t)rbo->secs_since_valid_hangup -
 				 rbo->secs_since_valid_ping) * LWS_US_PER_SEC);
+
+	/*
+	 * Schedule a protocol-dependent ping.  That comes last, since the role
+	 * may know a reason to put the hangup off
+	 */
+
+	lwsl_wsi_info(wsi, "scheduling validity check");
+
+	if (lws_rops_fidx(wsi->role_ops, LWS_ROPS_issue_keepalive))
+		lws_rops_func_fidx(wsi->role_ops, LWS_ROPS_issue_keepalive).
+							issue_keepalive(wsi, 0);
 }
 
 /*

@@ -110,6 +110,11 @@ lws_handle_POLLOUT_event(struct lws *wsi, struct lws_pollfd *pollfd)
 	 * If we are going to disable POLLOUT, we will check that first.
 	 */
 
+#if defined(LWS_ROLE_WS)
+	if (lwsi_role_ws(wsi) && !wsi->mux_substream)
+		lws_ws_tx_room(wsi);
+#endif
+
 	/*
 	 * user callback is lowest priority to get these notifications
 	 * actually, since other pending things cannot be disordered

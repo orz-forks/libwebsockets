@@ -203,6 +203,17 @@ lws_client_quic_path_proven(struct lws *wsi)
 	if (wsi->a.context->io_plumbing->quic_path_proven)
 		wsi->a.context->io_plumbing->quic_path_proven(wsi);
 }
+
+/*
+ * the app gave the client up during its QUIC handshake: IO keeps in mind how
+ * long the server had been silent by then (IO's plumbing)
+ */
+static LWS_INLINE void
+lws_client_quic_attempt_given_up(struct lws *wsi)
+{
+	if (wsi->a.context->io_plumbing->quic_given_up)
+		wsi->a.context->io_plumbing->quic_given_up(wsi);
+}
 #endif
 
 #if defined(LWS_WITH_HTTP_PROXY)

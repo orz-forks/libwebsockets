@@ -2168,9 +2168,10 @@ lws_create_context(const struct lws_context_creation_info *info)
 		}
 
 		/* learned RFC 7838 alt-svc h3 endpoints, keyed by origin
-		 * address + port, payload is the u16 alt port */
+		 * address + port, payload is the u16 alt port... and the u32
+		 * us left of the h3 grace, for those that did not answer yet */
 		cci.name		= "ALTSVC";
-		cci.max_payload		= 2;
+		cci.max_payload		= sizeof(uint32_t);
 
 		context->altsvc_cache = lws_cache_create(&cci);
 		if (!context->altsvc_cache) {

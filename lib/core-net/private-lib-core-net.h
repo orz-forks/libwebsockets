@@ -1965,6 +1965,11 @@ typedef struct lws_io_plumbing {
 	 * the server, so QUIC gets through: whatever it waited on to decide
 	 * if it should fall back to TCP is answered.  IO's is
 	 * lws_client_quic_path_proven(). */
+	void (*quic_given_up)(struct lws *wsi);
+	/**< the app closes the client wsi while its QUIC handshake is under
+	 * way: if nothing was heard from the server yet, that counts when IO
+	 * decides about the next attempt on it.  IO's is
+	 * lws_client_quic_attempt_given_up(). */
 	void (*vhost_jit_grace)(struct lws_vhost *vh);
 	/**< vh, made for a peer trusted just in time, lost its last
 	 * connection: keep it a grace period in case another comes, then
@@ -2442,6 +2447,17 @@ lws_client_alt_svc_learn(struct lws *wsi);
 
 void
 lws_client_alt_svc_forget(struct lws *wsi);
+
+#if defined(LWS_ROLE_H3) || defined(LWS_ROLE_QUIC)
+uint32_t
+lws_client_h3_grace_left(struct lws *wsi, uint32_t grace_us);
+
+void
+lws_client_h3_grace_note(struct lws *wsi, uint32_t left_us);
+
+void
+lws_client_h3_grace_clear(struct lws *wsi);
+#endif
 
 int LWS_WARN_UNUSED_RESULT
 lws_http_transaction_completed_client(struct lws *wsi);

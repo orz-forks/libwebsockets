@@ -359,6 +359,102 @@ lws_client_alt_svc_forget(struct lws *wsi)
 
 	lws_snprintf(key, sizeof(key), "altsvc_%s_%u", ads, wsi->c_port);
 	lws_cache_item_remove(wsi->a.context->altsvc_cache, key);
+
+#if defined(LWS_ROLE_H3) || defined(LWS_ROLE_QUIC)
+	/* if it is advertised again, it gets the whole grace again */
+	lws_client_h3_grace_clear(wsi);
+#endif
 }
+
+#if defined(LWS_ROLE_H3) || defined(LWS_ROLE_QUIC)
+/*
+ * What an alternative has left of the h3 grace, when attempts on it were given
+ * up before it answered.  If each had the whole grace, an app whose requests
+ * all have a deadline shorter than that would never get to the fallback to
+ * TCP, on a network that drops UDP.
+ *
+ * It is not in the item of the alternative itself, since that is replaced each
+ * time the origin advertises it, eg, in a response on another connection.
+ */
+
+static int
+h3_grace_key(struct lws *wsi, char *key, size_t len)
+{
+	const char *ads;
+
+	if (!wsi->a.context->altsvc_cache || !wsi->c_port)
+		return 1;
+
+	ads = lws_wsi_client_stash_item(wsi, CIS_ADDRESS,
+					_WSI_TOKEN_CLIENT_PEER_ADDRESS);
+	if (!ads)
+		ads = wsi->cli_hostname_copy;
+
+	if (!ads)
+		return 1;
+
+	lws_snprintf(key, len, "h3grace_%s_%u_%u", ads, wsi->c_port,
+		     wsi->quic_alt_port);
+
+	return 0;
+}
+
+/* Returns the grace for a new attempt: what is left, or all of it */
+
+uint32_t
+lws_client_h3_grace_left(struct lws *wsi, uint32_t grace_us)
+{
+	const void *payload;
+	uint32_t left_us;
+	char key[256];
+	size_t plen;
+
+	if (h3_grace_key(wsi, key, sizeof(key)))
+		return grace_us;
+
+	lws_cache_lock(wsi->a.context->altsvc_cache);
+	if (!lws_cache_item_get(wsi->a.context->altsvc_cache, key, &payload,
+				&plen) && plen == sizeof(left_us)) {
+		memcpy(&left_us, payload, sizeof(left_us));
+		if (left_us < grace_us)
+			grace_us = left_us;
+	}
+	lws_cache_unlock(wsi->a.context->altsvc_cache);
+
+	return grace_us;
+}
+
+/*
+ * An attempt that had left_us of its grace to go was given up.  Of attempts
+ * side by side the least counts: they waited at the same time.
+ */
+
+void
+lws_client_h3_grace_note(struct lws *wsi, uint32_t left_us)
+{
+	char key[256];
+
+	if (h3_grace_key(wsi, key, sizeof(key)))
+		return;
+
+	left_us = lws_client_h3_grace_left(wsi, left_us);
+
+	/* the alternative itself is not remembered for longer either */
+	lws_cache_write_through(wsi->a.context->altsvc_cache, key,
+				(const uint8_t *)&left_us, sizeof(left_us),
+				lws_wsi_now(wsi) + ((lws_usec_t)
+					ALT_SVC_MA_MAX_SECS * LWS_US_PER_SEC),
+				NULL);
+}
+
+void
+lws_client_h3_grace_clear(struct lws *wsi)
+{
+	char key[256];
+
+	if (!h3_grace_key(wsi, key, sizeof(key)))
+		lws_cache_item_remove(wsi->a.context->altsvc_cache, key);
+}
+#endif
 
 #endif

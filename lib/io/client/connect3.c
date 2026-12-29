@@ -192,6 +192,24 @@ lws_client_quic_path_proven(struct lws *wsi)
 
 	lwsl_wsi_info(wsi, "QUIC gets through, h3 grace ends");
 	lws_sul_cancel(&wsi->io->sul_h3_grace);
+	lws_client_h3_grace_clear(wsi);
+}
+
+/*
+ * The app gave up while QUIC was still being made.  If the server has not been
+ * heard yet, the next attempt on it goes on with what is left of our grace.
+ */
+void
+lws_client_quic_attempt_given_up(struct lws *wsi)
+{
+	lws_usec_t left;
+
+	if (wsi->io->quic_peer_rejected ||
+	    !lws_dll2_owner(&wsi->io->sul_h3_grace.list))
+		return;
+
+	left = wsi->io->sul_h3_grace.us - lws_now_usecs();
+	lws_client_h3_grace_note(wsi, left > 0 ? (uint32_t)left : 0);
 }
 
 static void
@@ -238,6 +256,16 @@ lws_client_h3_grace_cb(lws_sorted_usec_list_t *sul)
 		return;
 
 #if defined(LWS_ROLE_H3) || defined(LWS_ROLE_QUIC)
+	if (wsi->close_decided) {
+		/*
+		 * The app gave it up at the same moment, and the close is due
+		 * next.  The restart would undo that, and send the request.
+		 */
+		if (!wsi->io->quic_peer_rejected)
+			lws_client_h3_grace_note(wsi, 0);
+		return;
+	}
+
 	if (wsi->io->quic_peer_rejected) {
 		lws_client_quic_rejected(wsi);
 		return;
@@ -1715,6 +1743,12 @@ ads_known:
 		if (!tcp_fallback) {
 			lwsl_wsi_info(wsi, "QUIC socket created, no TCP fallback");
 		} else {
+#if defined(LWS_ROLE_H3) || defined(LWS_ROLE_QUIC)
+			grace_us = lws_client_h3_grace_left(wsi, grace_us);
+			if (!grace_us)
+				/* it is over: go on over TCP right away */
+				grace_us = 1;
+#endif
 			lwsl_wsi_info(wsi, "QUIC socket created, starting grace timer %uus", (unsigned int)grace_us);
 			lws_sul_schedule(wsi->a.context, wsi->tsi, &wsi->io->sul_h3_grace,
 					 lws_client_h3_grace_cb, grace_us);

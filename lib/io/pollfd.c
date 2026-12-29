@@ -1188,6 +1188,7 @@ const lws_io_plumbing_t lws_io_plumbing_default = {
 #if defined(LWS_WITH_CLIENT) && \
     (defined(LWS_ROLE_H3) || defined(LWS_ROLE_QUIC))
 	.quic_path_proven	= lws_client_quic_path_proven,
+	.quic_given_up		= lws_client_quic_attempt_given_up,
 #endif
 #if defined(LWS_WITH_TLS_JIT_TRUST)
 	.vhost_jit_grace	= lws_tls_jit_trust_vh_start_grace,

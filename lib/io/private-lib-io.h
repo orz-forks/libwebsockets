@@ -215,6 +215,8 @@ void
 lws_client_quic_peer_rejected(struct lws *wsi);
 void
 lws_client_quic_path_proven(struct lws *wsi);
+void
+lws_client_quic_attempt_given_up(struct lws *wsi);
 #endif
 
 

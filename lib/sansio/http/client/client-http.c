@@ -1778,7 +1778,7 @@ lws_client_conn_over(struct lws *wsi)
 /*
  * The app closes the connection, maybe while quic is still connecting it.  That
  * is no failure of quic: there is nothing to go on with over tcp, nor a reason
- * to forget that the server has h3.
+ * to forget that the server has h3.  It counts for the h3 grace, though.
  */
 void
 lws_client_quic_given_up(struct lws *wsi)
@@ -1787,6 +1787,7 @@ lws_client_quic_given_up(struct lws *wsi)
 		/* it is not on quic, or is up */
 		return;
 
+	lws_client_quic_attempt_given_up(wsi);
 	wsi->tried_quic = 0;
 	lws_client_conn_over(wsi);
 }

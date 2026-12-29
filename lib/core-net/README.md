@@ -76,3 +76,8 @@ An h3 connection is queued on in the same way while quic's handshake is under wa
 if the request that opens it set `LCCSCF_PIPELINE` too.  If quic does not come up,
 that request starts over on tcp.  Whenever an h3 connection ends, also before it was
 up, those still queued on it look for another to share.
+
+The grace that quic has to get an answer from the server, before the request goes on
+over tcp, is for all the attempts on that server together.  One that is given up
+before its grace is over, eg, since the app has a shorter deadline, leaves the rest
+of it to the next.  An answer gives the server the whole grace again.

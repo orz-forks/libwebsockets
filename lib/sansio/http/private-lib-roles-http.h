@@ -1090,6 +1090,8 @@ lws_handling_result_t
 lws_h1_client_rx_done(struct lws *wsi);
 int
 lws_h1_client_body_done_check(struct lws *wsi);
+void
+lws_client_conn_over(struct lws *wsi);
 #endif
 
 int

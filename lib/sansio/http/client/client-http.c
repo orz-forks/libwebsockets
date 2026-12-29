@@ -1760,6 +1760,21 @@ lws_client_restart_queued(struct lws *wsi, char pipeline)
 }
 
 /*
+ * The connection is over, and those queued on it never had a turn: they look
+ * for another to share.  If they were closed with it, an app that tries them
+ * again may give each a connection of its own.
+ */
+void
+lws_client_conn_over(struct lws *wsi)
+{
+	lws_vhost_lock(wsi->a.vhost);
+	/* its close may take a while yet: they must not find it again */
+	lws_dll2_remove(&wsi->dll_cli_active_conns);
+	lws_client_restart_queued(wsi, 1);
+	lws_vhost_unlock(wsi->a.vhost);
+}
+
+/*
  * Returns LWS_HPI_RET_HANDLED, or when the response ended the wsi's part in
  * this pass, what the close of it said: LWS_HPI_RET_WSI_ALREADY_DIED, it was
  * freed, or LWS_HPI_RET_CLOSING, it lives on, in its close or restarted to
@@ -3559,6 +3574,8 @@ lws_client_reset(struct lws **pwsi, int ssl, const char *address, int port,
 	 */
 	pt = &wsi->a.context->pt[(int)wsi->tsi];
 	lws_context_lock(wsi->a.context, __func__); /* ------------- cx { */
+	/* eg, quic did not come up: the reset would close those queued on us */
+	lws_client_conn_over(wsi);
 	lws_pt_lock(pt, __func__); /* ----------------------------- pt { */
 	__lws_reset_wsi(wsi); /* detaches ah here */
 	lws_pt_unlock(pt); /* } pt */

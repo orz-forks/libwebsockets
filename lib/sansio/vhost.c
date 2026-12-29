@@ -797,6 +797,21 @@ lws_client_h1_conn_free(struct lws *w)
 }
 #endif
 
+#if defined(LWS_ROLE_H3)
+/*
+ * Is it a quic connection in its handshake that will carry h3 streams?  Its
+ * request must have said that it may be shared: one that did not has the
+ * connection for itself, as on tcp, until that is up and any may join.
+ */
+static int
+lws_client_h3_connecting(struct lws *w)
+{
+	return !strcmp(w->role_ops->name, "quic") &&
+	       !lws_wsi_client_nwsi_migrated(w) && w->client_pipeline &&
+	       !strcmp(w->alpn, "h3");
+}
+#endif
+
 void
 lws_client_conn_offer(struct lws *wsi)
 {
@@ -891,14 +906,17 @@ lws_vhost_active_conns(struct lws *wsi, struct lws **nwsi, const char *adsin)
 		     * An established h3 connection is represented here by
 		     * its quic network wsi, whose role is quic, not http:
 		     * a new http connection to the same origin can ride it
-		     * as another h3 stream (the "just join h3" below).
+		     * as another h3 stream (the "just join h3" below).  One
+		     * still in its handshake is that wsi too: we queue on it
+		     * until it is up, as on a tcp one that may become h2.
 		     */
 		    (w->role_ops == wsi->role_ops ||
 		     (lwsi_role_http(w) && lwsi_role_http(wsi))
 #if defined(LWS_ROLE_H3)
 		     || (lwsi_role_http(wsi) && w->role_ops &&
 			 !strcmp(w->role_ops->name, "quic") &&
-			 lws_wsi_client_nwsi_migrated(w))
+			 (lws_wsi_client_nwsi_migrated(w) ||
+			  lws_client_h3_connecting(w)))
 #endif
 		    ) &&
 		     /* ... same role, or at least both some kind of http */

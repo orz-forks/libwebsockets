@@ -7740,14 +7740,17 @@ rops_close_kill_connection_quic(struct lws *wsi, enum lws_close_status reason)
 
 #if defined(LWS_ROLE_H3) && defined(LWS_WITH_CLIENT)
 	/*
-	 * Requests the server left unanswered may go again, elsewhere... but
-	 * not while we are going away ourselves: the retry would connect
+	 * Requests the server left unanswered may go again, elsewhere, and
+	 * those that wait for a stream go there too... but not while we are
+	 * going away ourselves: the retry would connect
 	 */
 	if (qn && qn->nwsi == wsi && wsi->h3.h3n &&
 	    reason != LWS_CLOSE_STATUS_NOSTATUS_CONTEXT_DESTROY &&
 	    !wsi->a.context->being_destroyed &&
-	    !(wsi->a.vhost && wsi->a.vhost->being_destroyed))
+	    !(wsi->a.vhost && wsi->a.vhost->being_destroyed)) {
 		lws_h3_client_retry_unanswered(wsi);
+		lws_client_conn_over(wsi);
+	}
 #endif
 
 	if(!lws_dll2_is_empty(&wsi->mux.child_list_owner))

@@ -71,3 +71,8 @@ h2 connections act the same as h1 before the initial connection has been made,
 but once it is made all the queued connections join the network connection as
 child mux streams immediately, "broadside", binding the stream to the existing
 network connection.
+
+An h3 connection is queued on in the same way while quic's handshake is under way,
+if the request that opens it set `LCCSCF_PIPELINE` too.  If quic does not come up,
+that request starts over on tcp.  Whenever an h3 connection ends, also before it was
+up, those still queued on it look for another to share.

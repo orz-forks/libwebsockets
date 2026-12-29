@@ -344,7 +344,17 @@ enum lws_quic_frame_type {
  * A logical frame queued for transmission or in-flight waiting for ACK.
  */
 struct lws_quic_tx_frame {
-	lws_dll2_t		list; /* membership in pending_tx or in_flight */
+	/*
+	 * membership in pending_tx or in_flight: a frame joins pending_tx by
+	 * lws_quic_frame_pend(), and leaves either by lws_quic_frame_unlink()
+	 * or lws_quic_frame_free()
+	 */
+	lws_dll2_t		list;
+	/*
+	 * STREAM, STREAM_DATA_BLOCKED and MAX_STREAM_DATA: membership in their
+	 * stream's tx_frames, until that closes
+	 */
+	lws_dll2_t		stream_list;
 
 	uint8_t			type; /* enum lws_quic_frame_type */
 
@@ -447,9 +457,15 @@ struct lws_quic_stream {
 	struct lws_quic_rx_held	rx_held; /* out-of-order data */
 
 	uint64_t		tx_offset;
-	/* Frames wait in the nwsi's pending_tx list, not here.
-	 * But we might need to track flow control per stream here. */
-	
+	/*
+	 * Frames wait in the nwsi's pending_tx list, not here, and then in its
+	 * in_flight.  These are the ones of this stream there: the others may
+	 * be thousands, so nothing about one stream looks for its own there.
+	 */
+	lws_dll2_owner_t	tx_frames;
+	uint32_t		tx_unsent; /* those in pending_tx that aren't
+					    * MAX_STREAM_DATA */
+
 	uint64_t		tx_max_data;
 	uint64_t		rx_max_data;
 	uint64_t		advertised_rx_max_data;
@@ -646,6 +662,8 @@ struct lws_quic_netconn {
 
 	/* Frames waiting to be bundled into outgoing packets */
 	lws_dll2_owner_t	pending_tx[LWS_QUIC_LEVEL_COUNT];
+	/* the payload of the frames in that of the App level */
+	size_t			pending_app_len;
 
 	/*
 	 * Frames that have been sent but are unacknowledged.  Each list is in
@@ -1210,6 +1228,21 @@ void
 lws_quic_stream_cleanup(struct lws *wsi);
 void
 lws_quic_stream_close_later(struct lws *wsi, int abandon);
+/*
+ * Nonzero if any STREAM frame of the stream, or one saying that it is blocked,
+ * waits to be sent, or if in_flight, waits for the peer to acknowledge it
+ */
+int
+lws_quic_stream_has_tx(struct lws *wsi, int in_flight);
+
+/* f waits to be sent, behind those that do already */
+void
+lws_quic_frame_pend(struct lws_quic_netconn *qn, int level,
+		    struct lws_quic_tx_frame *f);
+/* ... or ahead of them */
+void
+lws_quic_frame_pend_first(struct lws_quic_netconn *qn, int level,
+			  struct lws_quic_tx_frame *f);
 
 /* tell the peer the stream limit _local we will give it now */
 void

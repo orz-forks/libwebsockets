@@ -1301,33 +1301,9 @@ int lws_has_buffered_out(struct lws *wsi) {
 #endif
 
 #if defined(LWS_ROLE_QUIC)
-	if (wsi->quic.qs) {
-		struct lws *nwsi = lws_get_network_wsi(wsi);
-		struct lws_quic_netconn *qn = nwsi ? nwsi->quic.qn : NULL;
-		if (qn) {
-			uint64_t sid = wsi->quic.qs->stream_id;
-			int i;
-
-			for (i = 0; i < LWS_QUIC_LEVEL_COUNT; i++) {
-				lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1, qn->pending_tx[i].head) {
-					struct lws_quic_tx_frame *f = lws_container_of(d, struct lws_quic_tx_frame, list);
-					if (((f->type & 0xf8) == LWS_QUIC_FT_STREAM && f->stream_id == sid) ||
-					    (f->type == LWS_QUIC_FT_STREAM_DATA_BLOCKED && f->stream_id == sid)) {
-						lwsl_info("lws_has_buffered_out: %s has pending_tx stream/blocked frame on sid %llu\n", lws_wsi_tag(wsi), (unsigned long long)sid);
-						return 1;
-					}
-				} lws_end_foreach_dll_safe(d, d1);
-
-				lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1, qn->in_flight[i].head) {
-					struct lws_quic_tx_frame *f = lws_container_of(d, struct lws_quic_tx_frame, list);
-					if (((f->type & 0xf8) == LWS_QUIC_FT_STREAM && f->stream_id == sid) ||
-					    (f->type == LWS_QUIC_FT_STREAM_DATA_BLOCKED && f->stream_id == sid)) {
-						lwsl_info("lws_has_buffered_out: %s has in_flight stream/blocked frame on sid %llu\n", lws_wsi_tag(wsi), (unsigned long long)sid);
-						return 1;
-					}
-				} lws_end_foreach_dll_safe(d, d1);
-			}
-		}
+	if (lws_quic_stream_has_tx(wsi, 1)) {
+		lwsl_info("lws_has_buffered_out: %s has stream/blocked frames pending or in flight\n", lws_wsi_tag(wsi));
+		return 1;
 	}
 #endif
 
@@ -1355,24 +1331,8 @@ int lws_has_unsent_buffered_out(struct lws *wsi) {
 		return 1;
 
 #if defined(LWS_ROLE_QUIC)
-	if (wsi->quic.qs) {
-		struct lws *nwsi = lws_get_network_wsi(wsi);
-		struct lws_quic_netconn *qn = nwsi ? nwsi->quic.qn : NULL;
-		if (qn) {
-			uint64_t sid = wsi->quic.qs->stream_id;
-			int i;
-
-			for (i = 0; i < LWS_QUIC_LEVEL_COUNT; i++) {
-				lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1, qn->pending_tx[i].head) {
-					struct lws_quic_tx_frame *f = lws_container_of(d, struct lws_quic_tx_frame, list);
-					if (((f->type & 0xf8) == LWS_QUIC_FT_STREAM && f->stream_id == sid) ||
-					    (f->type == LWS_QUIC_FT_STREAM_DATA_BLOCKED && f->stream_id == sid)) {
-						return 1;
-					}
-				} lws_end_foreach_dll_safe(d, d1);
-			}
-		}
-	}
+	if (lws_quic_stream_has_tx(wsi, 0))
+		return 1;
 #endif
 
 	return 0;

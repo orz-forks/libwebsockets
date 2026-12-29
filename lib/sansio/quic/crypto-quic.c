@@ -1342,7 +1342,7 @@ error_handling:
 			if (f_hd) {
 				f_hd->type = LWS_QUIC_FT_HANDSHAKE_DONE;
 				f_hd->len = 0; /* No payload */
-				lws_dll2_add_tail(&f_hd->list, &wsi->quic.qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+				lws_quic_frame_pend(wsi->quic.qn, LWS_QUIC_LEVEL_APP, f_hd);
 				lws_callback_on_writable(wsi);
 			}
 

@@ -1054,7 +1054,7 @@ lws_quic_queue_path_response(struct lws *nwsi, const uint8_t *data,
 		f->dest_sa46 = *sa46;
 		f->has_dest = 1;
 	}
-	lws_dll2_add_head(&f->list, &qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+	lws_quic_frame_pend_first(qn, LWS_QUIC_LEVEL_APP, f);
 
 queued:
 #if defined(LWS_WITH_SYS_FAULT_INJECTION)

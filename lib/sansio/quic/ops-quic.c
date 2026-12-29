@@ -29,6 +29,152 @@
 
 static int quic_secret_cb(struct lws *wsi, enum lws_tls_quic_secret_type type, const uint8_t *secret, size_t secret_len);
 
+/* the stream f is a frame of, while there is one */
+static struct lws_quic_stream *
+lws_quic_frame_stream(struct lws_quic_tx_frame *f)
+{
+	if (lws_dll2_is_detached(&f->stream_list))
+		return NULL;
+
+	return lws_container_of(f->stream_list.owner, struct lws_quic_stream,
+				tx_frames);
+}
+
+/* f waits to be sent, ahead of before in that list, or if NULL, at its end */
+static void
+lws_quic_frame_pend_before(struct lws_quic_netconn *qn, int level,
+			   struct lws_quic_tx_frame *f, struct lws_dll2 *before)
+{
+	struct lws_quic_stream *qs = lws_quic_frame_stream(f);
+
+	if (before)
+		lws_dll2_add_before(&f->list, before);
+	else
+		lws_dll2_add_tail(&f->list, &qn->pending_tx[level]);
+
+	if (level == LWS_QUIC_LEVEL_APP)
+		qn->pending_app_len += f->len;
+	if (qs && f->type != LWS_QUIC_FT_MAX_STREAM_DATA)
+		qs->tx_unsent++;
+}
+
+void
+lws_quic_frame_pend(struct lws_quic_netconn *qn, int level,
+		    struct lws_quic_tx_frame *f)
+{
+	lws_quic_frame_pend_before(qn, level, f, NULL);
+}
+
+void
+lws_quic_frame_pend_first(struct lws_quic_netconn *qn, int level,
+			  struct lws_quic_tx_frame *f)
+{
+	lws_quic_frame_pend_before(qn, level, f, qn->pending_tx[level].head);
+}
+
+/* f leaves pending_tx or in_flight, to go to the other or be freed */
+static void
+lws_quic_frame_unlink(struct lws_quic_netconn *qn, struct lws_quic_tx_frame *f)
+{
+	struct lws_quic_stream *qs = lws_quic_frame_stream(f);
+	int l;
+
+	for (l = 0; l < LWS_QUIC_LEVEL_COUNT; l++)
+		if (f->list.owner == &qn->pending_tx[l]) {
+			if (l == LWS_QUIC_LEVEL_APP)
+				qn->pending_app_len -= f->len;
+			if (qs && f->type != LWS_QUIC_FT_MAX_STREAM_DATA)
+				qs->tx_unsent--;
+			break;
+		}
+
+	lws_dll2_remove(&f->list);
+}
+
+static void
+lws_quic_frame_free(struct lws_quic_netconn *qn, struct lws_quic_tx_frame *f)
+{
+	lws_quic_frame_unlink(qn, f);
+	lws_dll2_remove(&f->stream_list);
+	lws_free(f);
+}
+
+/*
+ * What is counted of the frames that wait is what they have.  Looking at them
+ * all each time a stream may write is only for builds with assert().
+ */
+#if !defined(NDEBUG)
+static void
+lws_quic_assert_pending(struct lws_quic_netconn *qn)
+{
+	size_t len = 0;
+
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			lws_dll2_get_head(&qn->pending_tx[LWS_QUIC_LEVEL_APP])) {
+		len += lws_container_of(d, struct lws_quic_tx_frame, list)->len;
+	} lws_end_foreach_dll(d);
+
+	assert(len == qn->pending_app_len);
+}
+
+static void
+lws_quic_assert_unsent(struct lws_quic_netconn *qn, struct lws_quic_stream *qs)
+{
+	uint32_t n = 0;
+	int l;
+
+	for (l = 0; l < LWS_QUIC_LEVEL_COUNT; l++)
+		lws_start_foreach_dll(struct lws_dll2 *, d,
+				      lws_dll2_get_head(&qn->pending_tx[l])) {
+			struct lws_quic_tx_frame *f = lws_container_of(d,
+						struct lws_quic_tx_frame, list);
+
+			if (f->stream_id == qs->stream_id &&
+			    ((f->type & 0xf8) == LWS_QUIC_FT_STREAM ||
+			     f->type == LWS_QUIC_FT_STREAM_DATA_BLOCKED))
+				n++;
+		} lws_end_foreach_dll(d);
+
+	assert(n == qs->tx_unsent);
+}
+#else
+#define lws_quic_assert_pending(_qn)
+#define lws_quic_assert_unsent(_qn, _qs)
+#endif
+
+int
+lws_quic_stream_has_tx(struct lws *wsi, int in_flight)
+{
+	struct lws_quic_stream *qs = wsi->quic.qs;
+
+	if (!qs)
+		return 0;
+
+#if !defined(NDEBUG)
+	{
+		struct lws *nwsi = lws_get_quic_network_wsi(wsi);
+
+		if (nwsi && nwsi->quic.qn)
+			lws_quic_assert_unsent(nwsi->quic.qn, qs);
+	}
+#endif
+
+	if (qs->tx_unsent)
+		return 1;
+
+	if (in_flight)
+		lws_start_foreach_dll(struct lws_dll2 *, d,
+				      lws_dll2_get_head(&qs->tx_frames)) {
+			struct lws_quic_tx_frame *f = lws_container_of(d,
+					struct lws_quic_tx_frame, stream_list);
+
+			if (f->type != LWS_QUIC_FT_MAX_STREAM_DATA)
+				return 1;
+		} lws_end_foreach_dll(d);
+
+	return 0;
+}
+
 /*
  * 0-RTT debug accounting helper for the QUIC-Interop-Runner "zerortt"
  * failure mode (client emits too many bytes in 1-RTT packets after
@@ -160,12 +306,11 @@ lws_quic_initial_requeue(struct lws_quic_netconn *qn)
 					struct lws_quic_tx_frame, list);
 
 		bytes += f->wire_len;
-		lws_dll2_remove(&f->list);
+		lws_quic_frame_unlink(qn, f);
 		f->sent_in_pn = 0;
 		f->sent_time_us = 0;
 		f->wire_len = 0;
-		lws_dll2_add_tail(&f->list,
-				  &qn->pending_tx[LWS_QUIC_LEVEL_INITIAL]);
+		lws_quic_frame_pend(qn, LWS_QUIC_LEVEL_INITIAL, f);
 	} lws_end_foreach_dll_safe(d, d1);
 
 	if (bytes && qn->cc_ops && qn->cc_ops->on_discard && qn->nwsi)
@@ -246,9 +391,9 @@ lws_quic_early_tx_to_app(struct lws_quic_netconn *qn)
 		struct lws_quic_tx_frame *f = lws_container_of(d,
 					struct lws_quic_tx_frame, list);
 
-		lws_dll2_remove(&f->list);
+		lws_quic_frame_unlink(qn, f);
 		lws_quic_dbg_1rtt_account(qn, f, "early-to-1rtt");
-		lws_dll2_add_tail(&f->list, &qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+		lws_quic_frame_pend(qn, LWS_QUIC_LEVEL_APP, f);
 	} lws_end_foreach_dll_safe(d, d1);
 }
 
@@ -269,7 +414,7 @@ lws_quic_queue_path_challenge(struct lws *nwsi)
 		nwsi->quic.qn->path_challenge_pending = 1;
 
 		lws_quic_dbg_1rtt_account(nwsi->quic.qn, f_pc, "path-challenge");
-		lws_dll2_add_tail(&f_pc->list, &nwsi->quic.qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+		lws_quic_frame_pend(nwsi->quic.qn, LWS_QUIC_LEVEL_APP, f_pc);
 		lws_callback_on_writable(nwsi);
 	}
 }
@@ -410,7 +555,7 @@ lws_quic_pmtud_queue_probe(struct lws_quic_netconn *qn, uint8_t kind)
 	f->pmtud_probe	= kind;
 	lws_quic_dbg_1rtt_account(qn, f, "pmtud-probe");
 	/* lws_quic_packet_tx() sends it ahead of what else is waiting */
-	lws_dll2_add_tail(&f->list, &qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+	lws_quic_frame_pend(qn, LWS_QUIC_LEVEL_APP, f);
 	lws_callback_on_writable(qn->nwsi);
 
 	return 0;
@@ -793,8 +938,7 @@ lws_quic_path_probe_drop_queued(struct lws_quic_netconn *qn)
 
 		if (f->has_dest &&
 		    lws_quic_sa46_same_path(&f->dest_sa46, &qn->probing_sa46)) {
-			lws_dll2_remove(&f->list);
-			lws_free(f);
+			lws_quic_frame_free(qn, f);
 		}
 	} lws_end_foreach_dll_safe(d, d1);
 }
@@ -860,8 +1004,7 @@ lws_quic_path_probe_abandon(struct lws *nwsi, const char *failed)
 					struct lws_quic_tx_frame, list);
 
 		if (f->type == LWS_QUIC_FT_PATH_CHALLENGE) {
-			lws_dll2_remove(&f->list);
-			lws_free(f);
+			lws_quic_frame_free(qn, f);
 		}
 	} lws_end_foreach_dll_safe(d, d1);
 }
@@ -898,7 +1041,7 @@ lws_quic_path_probe_queue_challenge(struct lws *nwsi)
 	f->has_dest	= 1;
 
 	qn->path_challenge_pending = 1;
-	lws_dll2_add_head(&f->list, &qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+	lws_quic_frame_pend_first(qn, LWS_QUIC_LEVEL_APP, f);
 	lws_callback_on_writable(nwsi);
 
 	return 0;
@@ -1324,11 +1467,11 @@ lws_quic_pto_requeue_app(struct lws_quic_netconn *qn)
 			f = lws_container_of(d, struct lws_quic_tx_frame, list);
 			if (f->sent_in_pn != pn)
 				break;
-			lws_dll2_remove(d);
+			lws_quic_frame_unlink(qn, f);
 			bytes += f->wire_len;
 			f->wire_len = 0;
 			if (!lws_quic_frame_pto_resent(qn, f)) {
-				lws_free(f);
+				lws_quic_frame_free(qn, f);
 				continue;
 			}
 			taken += f->len;
@@ -1340,7 +1483,8 @@ lws_quic_pto_requeue_app(struct lws_quic_netconn *qn)
 	/* ahead of what is pending, in the order they were first sent */
 	while ((d = lws_dll2_get_tail(&resend))) {
 		lws_dll2_remove(d);
-		lws_dll2_add_head(d, &qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+		lws_quic_frame_pend_first(qn, LWS_QUIC_LEVEL_APP,
+				lws_container_of(d, struct lws_quic_tx_frame, list));
 	}
 
 	return bytes;
@@ -1393,12 +1537,12 @@ lws_quic_pto_cb(lws_sorted_usec_list_t *sul)
 
 				lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1, qn->in_flight[i].head) {
 					struct lws_quic_tx_frame *f = lws_container_of(d, struct lws_quic_tx_frame, list);
-					lws_dll2_remove(d);
+					lws_quic_frame_unlink(qn, f);
 					total_bytes_lost += f->wire_len;
 					f->wire_len = 0; /* CRITICAL: Reset wire_len */
 					if (rl == LWS_QUIC_LEVEL_APP)
 						lws_quic_dbg_1rtt_account(qn, f, "pto-requeue-early");
-					lws_dll2_add_tail(&f->list, &qn->pending_tx[rl]);
+					lws_quic_frame_pend(qn, rl, f);
 				} lws_end_foreach_dll_safe(d, d1);
 				lwsl_wsi_info(qn->nwsi, "QUIC PTO: Retransmitting level %d at level %d", i, rl);
 				sent_ping = 1;
@@ -1420,7 +1564,8 @@ lws_quic_pto_cb(lws_sorted_usec_list_t *sul)
 				/* Add at HEAD so the PING is serialized first, before data frames
 				 * fill the MTU and cause pto_probe_needed to decrement prematurely */
 				lws_quic_dbg_1rtt_account(qn, ping, "pto-ping");
-				lws_dll2_add_head(&ping->list, &qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+				lws_quic_frame_pend_first(qn, LWS_QUIC_LEVEL_APP,
+							  ping);
 				lwsl_wsi_info(qn->nwsi, "QUIC PTO: Enqueued PING for level 3");
                                 qn->pto_probe_needed = 1;
 			}
@@ -1436,7 +1581,7 @@ lws_quic_pto_cb(lws_sorted_usec_list_t *sul)
 			struct lws_quic_tx_frame *ping = lws_zalloc(sizeof(*ping), "pto ping");
 			if (ping) {
 				ping->type = LWS_QUIC_FT_PING;
-				lws_dll2_add_tail(&ping->list, &qn->pending_tx[target_level]);
+				lws_quic_frame_pend(qn, target_level, ping);
 				lwsl_wsi_info(qn->nwsi, "QUIC PTO: Enqueued PING for level %d (no in-flight, handshake incomplete)", target_level);
 				qn->pto_probe_needed = 1;
 			}
@@ -1620,8 +1765,7 @@ lws_quic_detect_loss(struct lws *nwsi, int level, uint64_t largest_acked)
 				/* not congestion, see RFC 9000 14.4 */
 				lws_quic_pc_lost(qn, &pc, f, 0);
 				bytes_off_path += f->wire_len;
-				lws_dll2_remove(&f->list);
-				lws_free(f);
+				lws_quic_frame_free(qn, f);
 				continue;
 			}
 
@@ -1629,8 +1773,7 @@ lws_quic_detect_loss(struct lws *nwsi, int level, uint64_t largest_acked)
 				/* the probe sends it again */
 				lws_quic_pc_lost(qn, &pc, f, 0);
 				bytes_off_path += f->wire_len;
-				lws_dll2_remove(&f->list);
-				lws_free(f);
+				lws_quic_frame_free(qn, f);
 				continue;
 			}
 
@@ -1640,7 +1783,7 @@ lws_quic_detect_loss(struct lws *nwsi, int level, uint64_t largest_acked)
 			lws_quic_pmtud_lost_packet(qn, f, &last_lost_pn);
 			lws_quic_pc_lost(qn, &pc, f, 1);
 
-			lws_dll2_remove(&f->list);
+			lws_quic_frame_unlink(qn, f);
 
 			int pending_lvl = curlvl;
 			if (curlvl == LWS_QUIC_LEVEL_EARLY)
@@ -1651,7 +1794,7 @@ lws_quic_detect_loss(struct lws *nwsi, int level, uint64_t largest_acked)
 				 * The lost bytes still count for cc,
 				 * but the frame itself is freed
 				 */
-				lws_free(f);
+				lws_quic_frame_free(qn, f);
 			} else {
 				f->wire_len = 0;
 
@@ -1669,11 +1812,8 @@ lws_quic_detect_loss(struct lws *nwsi, int level, uint64_t largest_acked)
 						&qn->pending_tx[pending_lvl]);
 					unsent_found = 1;
 				}
-				if (unsent)
-					lws_dll2_add_before(&f->list, unsent);
-				else
-					lws_dll2_add_tail(&f->list,
-						&qn->pending_tx[pending_lvl]);
+				lws_quic_frame_pend_before(qn, pending_lvl, f,
+							   unsent);
 			}
 		} lws_end_foreach_dll_safe(d, d1);
 	}
@@ -1754,8 +1894,7 @@ lws_quic_frame_acked(struct lws *nwsi, struct lws_quic_ack_walk *aw,
 	if (f->packet_size + LWS_QUIC_PMTU_OVERHEAD > LWS_QUIC_PMTU_BASE)
 		lws_quic_pmtud_big_acked(qn, f);
 
-	lws_dll2_remove(&f->list);
-	lws_free(f);
+	lws_quic_frame_free(qn, f);
 
 	child = lws_quic_stream_find(nwsi, sid);
 	if (child && (lwsi_flushing_to_close(child) ||
@@ -2036,15 +2175,13 @@ lws_quic_discard_keys(struct lws *nwsi, int level)
 
 	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1, qn->pending_tx[level].head) {
 		struct lws_quic_tx_frame *f = lws_container_of(d, struct lws_quic_tx_frame, list);
-		lws_dll2_remove(&f->list);
-		lws_free(f);
+		lws_quic_frame_free(qn, f);
 	} lws_end_foreach_dll_safe(d, d1);
 
 	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1, qn->in_flight[level].head) {
 		struct lws_quic_tx_frame *f = lws_container_of(d, struct lws_quic_tx_frame, list);
 		bytes_discarded += f->wire_len;
-		lws_dll2_remove(&f->list);
-		lws_free(f);
+		lws_quic_frame_free(qn, f);
 	} lws_end_foreach_dll_safe(d, d1);
 
 	/*
@@ -4188,8 +4325,8 @@ tp_ok:
 						}
 						memcpy(nwsi->quic.qn->path_challenge, f_pc->data, 8);
 						nwsi->quic.qn->path_challenge_pending = 1;
-						lws_dll2_add_head(&f_pc->list,
-							&nwsi->quic.qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+						lws_quic_frame_pend_first(nwsi->quic.qn,
+							LWS_QUIC_LEVEL_APP, f_pc);
 					}
 				}
 				lws_callback_on_writable(nwsi);
@@ -4243,8 +4380,7 @@ tp_ok:
 							nwsi->quic.qn->pending_tx[_li].head) {
 						struct lws_quic_tx_frame *_f = lws_container_of(_d,
 								struct lws_quic_tx_frame, list);
-						lws_dll2_remove(&_f->list);
-						lws_free(_f);
+						lws_quic_frame_free(nwsi->quic.qn, _f);
 					} lws_end_foreach_dll_safe(_d, _d1);
 				}
 				/*
@@ -4261,9 +4397,9 @@ tp_ok:
 						struct lws_quic_tx_frame *_f = lws_container_of(_d,
 								struct lws_quic_tx_frame, list);
 						if (_f->type == LWS_QUIC_FT_PATH_CHALLENGE) {
-							lws_dll2_remove(&_f->list);
-							lws_dll2_add_head(&_f->list,
-								&nwsi->quic.qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+							lws_quic_frame_unlink(nwsi->quic.qn, _f);
+							lws_quic_frame_pend_first(nwsi->quic.qn,
+								LWS_QUIC_LEVEL_APP, _f);
 						}
 					} lws_end_foreach_dll_safe(_d, _d1);
 				}
@@ -4569,7 +4705,7 @@ lws_tls_quic_tx_crypto_cb(struct lws *wsi, int level, const uint8_t *buf, size_t
 	qn->crypto_tx_offset[level] += len;
 
 	/* Add to the pending TX queue for this encryption level! */
-	lws_dll2_add_tail(&f->list, &qn->pending_tx[level]);
+	lws_quic_frame_pend(qn, level, f);
 
 	/* Wake up the event loop to instantly trigger POLLOUT and send the packet */
 	lws_callback_on_writable(wsi);
@@ -4648,8 +4784,7 @@ lws_quic_queue_connection_close(struct lws *nwsi, uint64_t err_code,
 			struct lws_quic_tx_frame *tf = lws_container_of(d, struct lws_quic_tx_frame, list);
 			if (tf->type != LWS_QUIC_FT_CRYPTO ||
 			    level == LWS_QUIC_LEVEL_APP) {
-				lws_dll2_remove(&tf->list);
-				lws_free(tf);
+				lws_quic_frame_free(qn, tf);
 			}
 		} lws_end_foreach_dll_safe(d, d1);
 	}
@@ -4680,7 +4815,7 @@ lws_quic_queue_connection_close(struct lws *nwsi, uint64_t err_code,
 
 		if (target_level == LWS_QUIC_LEVEL_APP)
 			lws_quic_dbg_1rtt_account(qn, f, "connection-close");
-		lws_dll2_add_tail(&f->list, &qn->pending_tx[target_level]);
+		lws_quic_frame_pend(qn, target_level, f);
 	}
 
 }
@@ -5022,9 +5157,8 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 				struct lws_quic_tx_frame *f =
 					lws_container_of(d, struct lws_quic_tx_frame, list);
 				if (f->pmtud_probe) {
-					lws_dll2_remove(&f->list);
-					lws_dll2_add_head(&f->list,
-						&qn->pending_tx[level]);
+					lws_quic_frame_unlink(qn, f);
+					lws_quic_frame_pend_first(qn, level, f);
 					break;
 				}
 			} lws_end_foreach_dll_safe(d, d1);
@@ -5045,9 +5179,8 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 				struct lws_quic_tx_frame *f =
 					lws_container_of(d, struct lws_quic_tx_frame, list);
 				if (f->type == LWS_QUIC_FT_PATH_CHALLENGE) {
-					lws_dll2_remove(&f->list);
-					lws_dll2_add_head(&f->list,
-						&qn->pending_tx[level]);
+					lws_quic_frame_unlink(qn, f);
+					lws_quic_frame_pend_first(qn, level, f);
 					break;
 				}
 			} lws_end_foreach_dll_safe(d, d1);
@@ -5121,8 +5254,7 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 				    (!qn->probing_sa46_valid ||
 				     !lws_quic_sa46_same_path(&f->dest_sa46,
 							      &qn->probing_sa46))) {
-					lws_dll2_remove(&f->list);
-					lws_free(f);
+					lws_quic_frame_free(qn, f);
 				}
 			} lws_end_foreach_dll_safe(d, d1);
 		}
@@ -5395,8 +5527,7 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 					 * behind it.  RFC 9221 5 lets a
 					 * DATAGRAM be dropped.
 					 */
-					lws_dll2_remove(&f->list);
-					lws_free(f);
+					lws_quic_frame_free(qn, f);
 					d = d1;
 					continue;
 				} else {
@@ -5484,6 +5615,10 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 					return LWS_TX_FAIL;
 				*f_sent = *f;
 				lws_dll2_clear(&f_sent->list);
+				lws_dll2_clear(&f_sent->stream_list);
+				if (!lws_dll2_is_detached(&f->stream_list))
+					lws_dll2_add_tail(&f_sent->stream_list,
+							  f->stream_list.owner);
 				f_sent->len = send_len;
 				f_sent->data = (uint8_t *)&f_sent[1];
 				memcpy(f_sent->data, f->data, send_len);
@@ -5503,6 +5638,8 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 
 				/* Update original f in pending_tx */
 				f->offset += send_len;
+				if (level == LWS_QUIC_LEVEL_APP)
+					qn->pending_app_len -= send_len;
 				f->len -= send_len;
 				f->data += send_len;
 
@@ -5513,7 +5650,7 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 				break; /* We filled the MTU */
 			} else {
 				/* Sent entirely */
-				lws_dll2_remove(&f->list);
+				lws_quic_frame_unlink(qn, f);
 				f->sent_in_pn = my_pn;
 				f->sent_time_us = lws_wsi_now(wsi);
 				if (!f->first_sent_us)
@@ -5833,14 +5970,15 @@ lws_quic_packet_sent(struct lws *wsi, const struct lws_quic_tx_pkt *tp, int n)
 				if (f->sent_in_pn == tp->pn) {
 					struct lws_dll2 *prev = lws_dll2_get_prev(d);
 					had_frames = 1;
-					lws_dll2_remove(d);
+					lws_quic_frame_unlink(qn, f);
 					/* before its pn goes */
 					lws_quic_pmtud_probe_unsent(qn, f);
 					f->sent_in_pn = 0;
 					f->sent_time_us = 0;
 					f->wire_len = 0;
 					/* Push to head so it is sent first next time */
-					lws_dll2_add_head(&f->list, &qn->pending_tx[tp->level]);
+					lws_quic_frame_pend_first(qn, tp->level,
+								  f);
 					d = prev;
 				} else {
 					break;
@@ -5894,8 +6032,7 @@ lws_quic_packet_sent(struct lws *wsi, const struct lws_quic_tx_pkt *tp, int n)
 						      "of %u not sent",
 						      (unsigned int)tp->len);
 					lws_quic_pmtud_probe_lost(qn, f);
-					lws_dll2_remove(d);
-					lws_free(f);
+					lws_quic_frame_free(qn, f);
 
 					qn->needs_ack[LWS_QUIC_LEVEL_APP] = 1;
 					lws_callback_on_writable(wsi);
@@ -6342,7 +6479,11 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 						f_sdb->limit = (w->quic.qs ? w->quic.qs->tx_offset : 0) +
 							(uint64_t)(w->txc.tx_cr > 0 ? w->txc.tx_cr : 0);
 						lws_quic_dbg_1rtt_account(qn, f_sdb, "stream-data-blocked-fairshare");
-						lws_dll2_add_head(&f_sdb->list, &qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+						if (w->quic.qs)
+							lws_dll2_add_tail(&f_sdb->stream_list,
+									  &w->quic.qs->tx_frames);
+						lws_quic_frame_pend_first(qn, LWS_QUIC_LEVEL_APP,
+									  f_sdb);
 					}
 					w->quic.tx_blocked_sent = 1;
 					lws_callback_on_writable(wsi);
@@ -6524,7 +6665,11 @@ rops_write_role_protocol_quic(struct lws *wsi, unsigned char *buf, size_t len,
 				f_sdb->stream_id = wsi->mux.my_sid;
 				f_sdb->limit = wsi->quic.qs ? wsi->quic.qs->tx_offset : 0;
 				lws_quic_dbg_1rtt_account(qn, f_sdb, "stream-data-blocked");
-				lws_dll2_add_head(&f_sdb->list, &qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+				if (wsi->quic.qs)
+					lws_dll2_add_tail(&f_sdb->stream_list,
+							  &wsi->quic.qs->tx_frames);
+				lws_quic_frame_pend_first(qn, LWS_QUIC_LEVEL_APP,
+							  f_sdb);
 			}
 			wsi->quic.tx_blocked_sent = 1;
 			did_enqueue = 1;
@@ -6537,7 +6682,8 @@ rops_write_role_protocol_quic(struct lws *wsi, unsigned char *buf, size_t len,
 				f_db->type = LWS_QUIC_FT_DATA_BLOCKED;
 				f_db->limit = qn->tx_conn_offset;
 				lws_quic_dbg_1rtt_account(qn, f_db, "data-blocked");
-				lws_dll2_add_head(&f_db->list, &qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+				lws_quic_frame_pend_first(qn, LWS_QUIC_LEVEL_APP,
+							  f_db);
 			}
 			nwsi->quic.tx_blocked_sent = 1;
 			did_enqueue = 1;
@@ -6618,7 +6764,9 @@ rops_write_role_protocol_quic(struct lws *wsi, unsigned char *buf, size_t len,
 
 	if (tx_level == LWS_QUIC_LEVEL_APP)
 		lws_quic_dbg_1rtt_account(qn, f, "stream-write");
-	lws_dll2_add_tail(&f->list, &qn->pending_tx[tx_level]);
+	if ((f->type & 0xf8) == LWS_QUIC_FT_STREAM)
+		lws_dll2_add_tail(&f->stream_list, &wsi->quic.qs->tx_frames);
+	lws_quic_frame_pend(qn, tx_level, f);
 
 	/* Wake up the event loop to send the packet */
 	lws_callback_on_writable(wsi);
@@ -6855,7 +7003,8 @@ lws_quic_fi_replay_cb(lws_sorted_usec_list_t *sul)
 	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 				   lws_dll2_get_head(&qn->fi_replays)) {
 		lws_dll2_remove(d);
-		lws_dll2_add_tail(d, &qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+		lws_quic_frame_pend(qn, LWS_QUIC_LEVEL_APP,
+				lws_container_of(d, struct lws_quic_tx_frame, list));
 	} lws_end_foreach_dll_safe(d, d1);
 
 	lwsl_wsi_notice(qn->nwsi, "quic_stream_replay: sending again");
@@ -6900,7 +7049,7 @@ lws_quic_queue_max_streams(struct lws *nwsi, int unidi)
 	f_max->stream_id = ~0ULL;
 	f_max->type = want_type;
 	f_max->limit = limit;
-	lws_dll2_add_tail(&f_max->list, &qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+	lws_quic_frame_pend(qn, LWS_QUIC_LEVEL_APP, f_max);
 	lws_callback_on_writable(nwsi);
 }
 
@@ -6956,7 +7105,6 @@ lws_quic_stream_cleanup(struct lws *wsi)
 		nwsi = nwsi->mux.parent_wsi;
 	}
 	struct lws_quic_netconn *qn = nwsi ? nwsi->quic.qn : NULL;
-	int i;
 
 	if (!wsi->quic.qs)
 		return;
@@ -7112,7 +7260,8 @@ lws_quic_stream_cleanup(struct lws *wsi)
 				f_reset->offset = wsi->quic.qs->close_app_err; /* app error code */
 				f_reset->limit = wsi->quic.qs->tx_offset; /* final size */
 				lws_quic_dbg_1rtt_account(qn, f_reset, "reset-stream");
-				lws_dll2_add_head(&f_reset->list, &qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+				lws_quic_frame_pend_first(qn, LWS_QUIC_LEVEL_APP,
+							  f_reset);
 			}
 		}
 
@@ -7132,7 +7281,8 @@ lws_quic_stream_cleanup(struct lws *wsi)
 				f_stop->stream_id = sid;
 				f_stop->offset = wsi->quic.qs->close_app_err; /* app error code */
 				lws_quic_dbg_1rtt_account(qn, f_stop, "stop-sending");
-				lws_dll2_add_tail(&f_stop->list, &qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+				lws_quic_frame_pend(qn, LWS_QUIC_LEVEL_APP,
+						    f_stop);
 			}
 		}
 
@@ -7188,36 +7338,21 @@ lws_quic_stream_cleanup(struct lws *wsi)
 		 * POST without draining the body), our completed response
 		 * frames must still be delivered.
 		 */
-		if (tx_reset) {
-			for (i = 0; i < LWS_QUIC_LEVEL_COUNT; i++) {
-				/* Purge pending_tx */
-				lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1, qn->pending_tx[i].head) {
-					struct lws_quic_tx_frame *f = lws_container_of(d, struct lws_quic_tx_frame, list);
-					int is_stream_frame = ((f->type & 0xf8) == LWS_QUIC_FT_STREAM) ||
-							      (f->type == LWS_QUIC_FT_MAX_STREAM_DATA) ||
-							      (f->type == LWS_QUIC_FT_STREAM_DATA_BLOCKED);
-					if (is_stream_frame && f->stream_id == sid) {
-						lws_dll2_remove(&f->list);
-						lws_free(f);
-					}
-				} lws_end_foreach_dll_safe(d, d1);
+		while (tx_reset && wsi->quic.qs->tx_frames.head) {
+			struct lws_quic_tx_frame *f = lws_container_of(
+					wsi->quic.qs->tx_frames.head,
+					struct lws_quic_tx_frame, stream_list);
 
-				/* Purge in_flight */
-				lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1, qn->in_flight[i].head) {
-					struct lws_quic_tx_frame *f = lws_container_of(d, struct lws_quic_tx_frame, list);
-					int is_stream_frame = ((f->type & 0xf8) == LWS_QUIC_FT_STREAM) ||
-							      (f->type == LWS_QUIC_FT_MAX_STREAM_DATA) ||
-							      (f->type == LWS_QUIC_FT_STREAM_DATA_BLOCKED);
-					if (is_stream_frame && f->stream_id == sid) {
-						if (qn->cc_ops && qn->cc_ops->on_discard)
-							qn->cc_ops->on_discard(nwsi, f->wire_len);
-						lws_dll2_remove(&f->list);
-						lws_free(f);
-					}
-				} lws_end_foreach_dll_safe(d, d1);
-			}
+			/* only one in flight has a wire_len */
+			if (f->wire_len && qn->cc_ops && qn->cc_ops->on_discard)
+				qn->cc_ops->on_discard(nwsi, f->wire_len);
+			lws_quic_frame_free(qn, f);
 		}
 	}
+
+	/* what is left goes on without the stream */
+	while (wsi->quic.qs->tx_frames.head)
+		lws_dll2_remove(wsi->quic.qs->tx_frames.head);
 
 #if defined(LWS_WITH_SYS_FAULT_INJECTION)
 	/*
@@ -7495,8 +7630,8 @@ lws_quic_quiet_cb(lws_sorted_usec_list_t *sul)
 			if (ping) {
 				ping->type = LWS_QUIC_FT_PING;
 				lws_quic_dbg_1rtt_account(qn, ping, "quiet-ping");
-				lws_dll2_add_tail(&ping->list,
-					&qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+				lws_quic_frame_pend(qn, LWS_QUIC_LEVEL_APP,
+						    ping);
 				lws_callback_on_writable(qn->nwsi);
 			}
 		}
@@ -7623,15 +7758,13 @@ lws_quic_netconn_destroy(struct lws_quic_netconn **pqn)
 		/* Free pending tx */
 		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1, qn->pending_tx[i].head) {
 			struct lws_quic_tx_frame *f = lws_container_of(d, struct lws_quic_tx_frame, list);
-			lws_dll2_remove(&f->list);
-			lws_free(f);
+			lws_quic_frame_free(qn, f);
 		} lws_end_foreach_dll_safe(d, d1);
 
 		/* Free in flight */
 		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1, qn->in_flight[i].head) {
 			struct lws_quic_tx_frame *f = lws_container_of(d, struct lws_quic_tx_frame, list);
-			lws_dll2_remove(&f->list);
-			lws_free(f);
+			lws_quic_frame_free(qn, f);
 		} lws_end_foreach_dll_safe(d, d1);
 
 		/* Free RX Crypto chunks */
@@ -7890,7 +8023,10 @@ rops_tx_credit_quic(struct lws *wsi, char peer_to_us, int add)
 						f_msd->limit = wsi->quic.qs->rx_max_data;
 						wsi->quic.qs->advertised_rx_max_data = wsi->quic.qs->rx_max_data;
 						lws_quic_dbg_1rtt_account(qn, f_msd, "max-stream-data");
-						lws_dll2_add_tail(&f_msd->list, &qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+						lws_dll2_add_tail(&f_msd->stream_list,
+								  &wsi->quic.qs->tx_frames);
+						lws_quic_frame_pend(qn, LWS_QUIC_LEVEL_APP,
+								    f_msd);
 					}
 					lws_callback_on_writable(nwsi);
 				}
@@ -7922,7 +8058,8 @@ rops_tx_credit_quic(struct lws *wsi, char peer_to_us, int add)
 					f_md->limit = qn->rx_max_data;
 					qn->advertised_rx_max_data = qn->rx_max_data;
 					lws_quic_dbg_1rtt_account(qn, f_md, "max-data");
-					lws_dll2_add_tail(&f_md->list, &qn->pending_tx[LWS_QUIC_LEVEL_APP]);
+					lws_quic_frame_pend(qn, LWS_QUIC_LEVEL_APP,
+							    f_md);
 				}
 				lws_callback_on_writable(nwsi);
 			}
@@ -7968,12 +8105,8 @@ rops_tx_credit_quic(struct lws *wsi, char peer_to_us, int add)
 			uint32_t mtu = nwsi->quic.qn->current_mtu ?
 				nwsi->quic.qn->current_mtu : 1280;
 
-			lws_start_foreach_dll(struct lws_dll2 *, d,
-				    lws_dll2_get_head(&nwsi->quic.qn->pending_tx[LWS_QUIC_LEVEL_APP])) {
-				struct lws_quic_tx_frame *f = lws_container_of(d,
-					struct lws_quic_tx_frame, list);
-				queued_bytes += f->len;
-			} lws_end_foreach_dll(d);
+			lws_quic_assert_pending(nwsi->quic.qn);
+			queued_bytes = nwsi->quic.qn->pending_app_len;
 
 			/*
 			 * Throttle based on available cwnd headroom: cap new writes
@@ -7986,8 +8119,7 @@ rops_tx_credit_quic(struct lws *wsi, char peer_to_us, int add)
 			 * queued, so that a whole one is ready to go when an
 			 * ACK opens it.  Not more: given an MTU every time it
 			 * asked, a stream moved all it had to send into
-			 * pending_tx, an MTU a turn, walking all of it above
-			 * for each.
+			 * pending_tx, an MTU a turn.
 			 */
 			if (nwsi->quic.qn->cc_state) {
 				struct lws_quic_cc_newreno *cc =

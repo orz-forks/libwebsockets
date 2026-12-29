@@ -40,9 +40,13 @@ lws_sul_hrtimer_cb(lws_sorted_usec_list_t *sul)
 
 	if (wsi->a.protocol &&
 	    wsi->a.protocol->callback(wsi, LWS_CALLBACK_TIMER,
-				    wsi->user_space, NULL, 0))
+				    wsi->user_space, NULL, 0)) {
+#if defined(LWS_WITH_CLIENT) && defined(LWS_ROLE_H3)
+		lws_client_quic_given_up(wsi);
+#endif
 		__lws_close_free_wsi(wsi, LWS_CLOSE_STATUS_NOSTATUS,
 				     "hrtimer cb errored");
+	}
 }
 
 void
@@ -192,6 +196,10 @@ lws_sul_wsitimeout_cb(lws_sorted_usec_list_t *sul)
 		 */
 		lwsi_set_skt_unusable(wsi, 1);
 #if defined(LWS_WITH_CLIENT)
+#if defined(LWS_ROLE_H3)
+	if (wsi->pending_timeout == PENDING_TIMEOUT_USER_OK)
+		lws_client_quic_given_up(wsi);
+#endif
 	lws_client_tunnel_timed_out(wsi);
 	/*
 	 * lwsi_transport() sees the phase under a close in progress, where

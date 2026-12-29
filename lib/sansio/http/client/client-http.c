@@ -1774,6 +1774,24 @@ lws_client_conn_over(struct lws *wsi)
 	lws_vhost_unlock(wsi->a.vhost);
 }
 
+#if defined(LWS_ROLE_H3)
+/*
+ * The app closes the connection, maybe while quic is still connecting it.  That
+ * is no failure of quic: there is nothing to go on with over tcp, nor a reason
+ * to forget that the server has h3.
+ */
+void
+lws_client_quic_given_up(struct lws *wsi)
+{
+	if (!wsi->tried_quic || strcmp(wsi->role_ops->name, "quic"))
+		/* it is not on quic, or is up */
+		return;
+
+	wsi->tried_quic = 0;
+	lws_client_conn_over(wsi);
+}
+#endif
+
 /*
  * Returns LWS_HPI_RET_HANDLED, or when the response ended the wsi's part in
  * this pass, what the close of it said: LWS_HPI_RET_WSI_ALREADY_DIED, it was

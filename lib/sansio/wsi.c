@@ -2617,23 +2617,34 @@ lws_wsi_mux_client_idle_check(struct lws *nwsi)
  * it), and if nothing admits them in time they fail to the app as any
  * connect would.  A stream being admitted takes the deadline off those
  * left behind, and sets its own.
+ *
+ * This is for each that joins the queue and for each stream that closes, and
+ * thousands may be queued.  They join at the tail, and all that were there the
+ * last time are as that left them: so go from the tail, only as far as those,
+ * unless what they need has changed.
  */
 void
 lws_wsi_mux_queue_deadline(struct lws *nwsi)
 {
-	int open = lws_wsi_mux_has_request_stream(nwsi);
+	unsigned int deadline = !lws_wsi_mux_has_request_stream(nwsi);
+	struct lws_dll2 *d = lws_dll2_get_tail(&nwsi->dll2_cli_txn_queue_owner);
 
-	lws_start_foreach_dll(struct lws_dll2 *, d,
-			      lws_dll2_get_head(&nwsi->dll2_cli_txn_queue_owner)) {
+	for (; d; d = lws_dll2_get_prev(d)) {
 		struct lws *w = lws_container_of(d, struct lws,
 						 dll2_cli_txn_queue);
 
-		if (open)
+		if (w->cli_queue_seen && w->cli_queue_deadline == deadline)
+			break;
+
+		w->cli_queue_seen = 1;
+		w->cli_queue_deadline = deadline & 1;
+
+		if (!deadline)
 			lws_set_timeout(w, NO_PENDING_TIMEOUT, 0);
 		else if (lws_dll2_is_detached(&w->sul_timeout.list))
 			lws_set_timeout(w, PENDING_TIMEOUT_AWAITING_CLIENT_HS_SEND,
 					(int)nwsi->a.context->timeout_secs);
-	} lws_end_foreach_dll(d);
+	}
 }
 #endif
 

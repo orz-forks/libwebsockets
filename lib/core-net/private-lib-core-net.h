@@ -1482,6 +1482,12 @@ struct lws {
 
 
 	unsigned int			close_decided:1; /* LWS_TO_KILL_ASYNC set */
+#if defined(LWS_WITH_CLIENT)
+	/* lws_wsi_mux_queue_deadline() saw to us since we joined the queue ... */
+	unsigned int			cli_queue_seen:1;
+	/* ... and that is what it did: we have a deadline there */
+	unsigned int			cli_queue_deadline:1;
+#endif
 	unsigned int			mux_substream:1;
 	/*
 	 * lws' own, carrying nothing the user asked for, so it has nothing to

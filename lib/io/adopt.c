@@ -1712,6 +1712,21 @@ lws_io_close_staged(struct lws *wsi)
 	    !(wsi->a.context->event_loop_ops->flags & LELOF_ISPOLL))
 		return 0;
 
+#if defined(LWS_WITH_TLS)
+	/*
+	 * The socket had no room for our close_notify: only POLLOUT brings the
+	 * next try, and the peer may be waiting for it before he sends his FIN.
+	 * Nothing is read before it has gone, so a level-armed POLLIN would
+	 * spin on any rx meanwhile: it comes back once it has
+	 * (_lws_service_fd_tsi()).
+	 */
+	if (lws_is_ssl(wsi) && wsi->io->tls.ssl &&
+	    !wsi->io->tls.close_notify_sent) {
+		__lws_change_pollfd(wsi, LWS_POLLIN, LWS_POLLOUT);
+
+		return 1;
+	}
+#endif
 	__lws_change_pollfd(wsi, LWS_POLLOUT, LWS_POLLIN);
 
 	return 1;

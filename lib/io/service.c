@@ -1825,6 +1825,9 @@ _lws_service_fd_tsi(struct lws_context *context, struct lws_pollfd *pollfd,
 			goto close_and_handled_l;
 		if (!wsi->io->tls.close_notify_sent)
 			goto handled; /* ours still has to go */
+		/* it was in the way of reading, see lws_io_close_staged() */
+		if (lws_change_pollfd(wsi, LWS_POLLOUT, LWS_POLLIN))
+			goto close_and_handled_l;
 	}
 #endif
 

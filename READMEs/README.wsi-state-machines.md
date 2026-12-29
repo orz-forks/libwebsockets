@@ -246,9 +246,10 @@ The close machine runs on top of the others without disturbing them.
   stream whose action completed.  Until the close is entered what it sends
   still goes; entering the close makes the flush the close's own.
   `lwsi_state()` reports it as `FLUSHING_BEFORE_CLOSE`.
-- `SHUTDOWN`: server side only, tcp half-close sent, waiting for the peer's
-  FIN so the close is not seen as abortive; never on a raw socket or without
-  a socket.
+- `SHUTDOWN`: tcp half-close sent, waiting for the peer's FIN so the close is
+  not seen as abortive; on the server side, on an h2 client connection that
+  told the peer GOAWAY and on a ws client after the closing handshake; never on
+  a raw socket or without a socket.
 - `DEAD_SOCKET`: out of the fd table, being freed.  `USER_TOLD` is the same
   state after the user's CLOSED callback ran.
 
@@ -263,8 +264,9 @@ check like `lwsi_close(wsi) >= LCS_DEAD_SOCKET` stays true once it is.
 
 Invariants the checker enforces: an unusable socket never enters
 `WAITING_TO_SEND_CLOSE`, `RETURNED_CLOSE`, `AWAITING_CLOSE_ACK` or
-`SHUTDOWN`; `RETURNED_CLOSE` only on a ws role; `SHUTDOWN` only on a server
-wsi with a socket; the close phase never goes backwards.
+`SHUTDOWN`; `RETURNED_CLOSE` only on a ws role; `SHUTDOWN` on the client side
+only on a mux network connection or a ws role; the close phase never goes
+backwards.
 
 ## Role changes
 

@@ -75,10 +75,25 @@ lws_client_conn_withdraw(struct lws *wsi)
  * may drop what it had not read yet, the GOAWAY with it (Windows does).  Its
  * streams have closed by now, so like a server's, its close waits for the
  * peer's FIN.
+ *
+ * And except for a ws client whose closing handshake is over: nothing it still
+ * has in the kernel may be lost, its last messages and its answer to the peer's
+ * CLOSE among them.  The peer's tls close_notify, which it may send before it
+ * has read them all, is unread rx just the same.  RFC 6455 7.1.1 has the client
+ * wait for the server to close the connection, too.
  */
 static int
 lws_close_client_stages(struct lws *wsi)
 {
+#if defined(LWS_ROLE_WS)
+	/*
+	 * ... he had our answer to his CLOSE, or his came while we waited for
+	 * it: that need not be an answer to ours, they can cross
+	 */
+	if (lwsi_role_ws(wsi) && !wsi->mux_substream &&
+	    lwsi_close(wsi) >= LCS_RETURNED_CLOSE)
+		return 1;
+#endif
 #if defined(LWS_ROLE_H2)
 	return lws_wsi_is_mux_nwsi(wsi) && lws_wsi_client_nwsi_migrated(wsi) &&
 	       wsi->h2.h2n->we_told_goaway;

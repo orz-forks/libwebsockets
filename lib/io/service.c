@@ -331,9 +331,10 @@ bail_die:
  * consuming it.  Each of those phases ends with our tx (the response, the
  * handshake, the flush, the CLOSE), not with anything the peer sends.
  *
- * A close staged in SHUTDOWN (a server's, or an h2 client connection's after
- * its GOAWAY) has sent its FIN and waits only for the peer's: its protocol is gone, so nothing parked on it can ever be consumed
- * either (the staging drops it, see __lws_close_free_wsi()).
+ * A close staged in SHUTDOWN (a server's, an h2 client connection's after its
+ * GOAWAY, or a ws client's after the closing handshake) has sent its FIN and
+ * waits only for the peer's: its protocol is gone, so nothing parked on it can
+ * ever be consumed either (the staging drops it, see __lws_close_free_wsi()).
  */
 int
 lws_wsi_state_parks_rx(struct lws *wsi)

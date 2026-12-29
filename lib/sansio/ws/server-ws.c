@@ -661,7 +661,7 @@ lws_process_ws_upgrade(struct lws *wsi)
 
 	/*
 	 * Select the first protocol we support from the list
-	 * the client sent us.
+	 * the client sent us, unless the app wants to do that.
 	 */
 
 	lws_tokenize_init(&ts, buf, LWS_TOKENIZE_F_COMMA_SEP_LIST |
@@ -669,7 +669,9 @@ lws_process_ws_upgrade(struct lws *wsi)
 				    LWS_TOKENIZE_F_DOT_NONTERM |
 				    LWS_TOKENIZE_F_PLUS_NONTERM |
 				    LWS_TOKENIZE_F_RFC7230_DELIMS);
-	n = lws_hdr_copy(wsi, buf, sizeof(buf) - 1, WSI_TOKEN_PROTOCOL);
+	n = 0;
+	if (!wsi->a.vhost->server_app_subprotocol)
+		n = lws_hdr_copy(wsi, buf, sizeof(buf) - 1, WSI_TOKEN_PROTOCOL);
 	if (n < 0)
 		return ws_upgrade_refuse(wsi, HTTP_STATUS_BAD_REQUEST,
 					 "protocol list too long");
@@ -856,8 +858,10 @@ handshake_0405_composed(struct lws_context *context, struct lws *wsi)
 	p += accept_len;
 
 	/* we can only return the protocol header if:
-	 *  - one came in, and ... */
-	if (lws_hdr_total_length(wsi, WSI_TOKEN_PROTOCOL) &&
+	 *  - it's for us to choose, or was by who we proxy for, and ... */
+	if ((!wsi->a.vhost->server_app_subprotocol || wsi->proxied_ws_parent) &&
+	    /*  - one came in, and ... */
+	    lws_hdr_total_length(wsi, WSI_TOKEN_PROTOCOL) &&
 	    /*  - it is not an empty string */
 	    wsi->a.protocol->name &&
 	    wsi->a.protocol->name[0]) {

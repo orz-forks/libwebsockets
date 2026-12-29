@@ -11,7 +11,8 @@
  * And that the app gets the uri as it was sent with .server_raw_uri, and every
  * value of a custom header sent several times.  And that with
  * .server_upgrade_optional, a request to upgrade is one like any other if the app
- * doesn't take it.
+ * doesn't take it.  And that with .server_app_subprotocol, a ws client gets the
+ * subprotocol the app chooses, if any, whatever it offers.
  *
  * The app answers with what it was given.  The client is a raw one, that sends
  * the bytes of each request itself.
@@ -36,6 +37,9 @@ struct leg {
 	uint8_t		no_ext;		/* .no_extended_connect */
 	uint8_t		raw;		/* .server_raw_uri */
 	uint8_t		upg;		/* .server_upgrade_optional */
+	uint8_t		sub;		/* .server_app_subprotocol */
+	uint8_t		ws;		/* the app takes the upgrade */
+	const char	*offer;		/* h2: the subprotocols */
 	uint8_t		any;
 	uint8_t		app;		/* how many requests the app gets */
 	uint8_t		split;		/* send it byte by byte */
@@ -45,6 +49,14 @@ struct leg {
 #define H1(_m, _r)	_m " /a HTTP/1.1\r\nHost: x\r\n" _r
 #define URI(_u)		"GET " _u " HTTP/1.1\r\nHost: x\r\n\r\n"
 #define UPG(_m, _p, _r)	H1(_m, "Connection: Upgrade\r\nUpgrade: " _p "\r\n" _r)
+#define WS(_r)		UPG("GET", "websocket", "Sec-WebSocket-Version: 13\r\n" \
+			    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" \
+			    _r "\r\n")
+#define OFFER(_o)	WS("Sec-WebSocket-Protocol: " _o "\r\n")
+
+/* as a subprotocol too long for lws, and two of them are as a list */
+#define X16		"xxxxxxxxxxxxxxxx"
+#define LONG_NAME	X16 X16 X16 X16 X16
 
 static const struct leg legs[] = {
 	/* h1: what lws knows, whatever the case */
@@ -191,6 +203,37 @@ static const struct leg legs[] = {
 				   "4\r\ndata\r\n0\r\n\r\n"),
 	  .expect = "POST /a body 1 4", .upg = 1, .app = 1, .split = 1 },
 
+	/* ws subprotocols: lws chooses by the names of the vhost's protocols */
+
+	{ .h1 = WS(""), .ws = 1,
+	  .expect = "ws open", .without = "-WebSocket-Protocol", .app = 1 },
+	{ .h1 = OFFER("x, app"), .ws = 1,
+	  .expect = "Sec-WebSocket-Protocol: app\r\n", .app = 1 },
+	{ .h1 = OFFER("x"), .ws = 1,		.expect = " 400 " },
+	{ .h1 = OFFER(LONG_NAME), .ws = 1,	.expect = " 400 " },
+	{ .h1 = OFFER(LONG_NAME ", " LONG_NAME), .ws = 1, .expect = " 400 " },
+	{ .method = "CONNECT", .path = "/a", .protocol = "websocket",
+	  .offer = "app", .ws = 1,		.expect = "ws open", .app = 1 },
+	{ .method = "CONNECT", .path = "/a", .protocol = "websocket",
+	  .offer = "x", .ws = 1,		.expect = "400" },
+
+	/* ... or the app does, here the "x-choose" of the request */
+
+	{ .h1 = WS(""), .ws = 1, .sub = 1,
+	  .expect = "ws open", .without = "-WebSocket-Protocol", .app = 1 },
+	{ .h1 = OFFER("x, app"), .ws = 1, .sub = 1,
+	  .expect = "ws open", .without = "-WebSocket-Protocol", .app = 1 },
+	{ .h1 = OFFER(LONG_NAME ", " LONG_NAME), .ws = 1, .sub = 1,
+	  .expect = "ws open", .without = "-WebSocket-Protocol", .app = 1 },
+	{ .h1 = WS("Sec-WebSocket-Protocol: x, app, y\r\nx-choose: y\r\n"),
+	  .ws = 1, .sub = 1,			.app = 1,
+	  .expect = "sec-websocket-protocol: y\r\n",
+	  .without = "Sec-WebSocket-Protocol" },
+	{ .method = "CONNECT", .path = "/a", .protocol = "websocket",
+	  .offer = "x", .ws = 1, .sub = 1,	.expect = "ws open", .app = 1 },
+	{ .method = "CONNECT", .path = "/a", .protocol = "websocket",
+	  .offer = LONG_NAME, .ws = 1, .sub = 1, .expect = "ws open", .app = 1 },
+
 	/* custom headers: one that repeats, around another */
 
 	{ .h1 = H1("GET", "x-a: 1\r\nx-b: 22\r\nX-A: 333\r\n\r\n"),
@@ -253,10 +296,37 @@ callback_app(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 
 	switch (reason) {
 	case LWS_CALLBACK_HTTP_CONFIRM_UPGRADE:
+		if (legs[cur].ws)
+			return 0;
 		if (!legs[cur].upg)
 			lws_return_http_status(wsi, HTTP_STATUS_UNAUTHORIZED,
 					       NULL);
 		return 1;
+
+	case LWS_CALLBACK_ADD_HEADERS:
+	{
+		struct lws_process_html_args *args =
+					(struct lws_process_html_args *)in;
+
+		if (!legs[cur].ws ||
+		    lws_hdr_custom_copy(wsi, name, sizeof(name), "x-choose:",
+					9) < 0)
+			break;
+		return lws_add_http_header_by_name(wsi,
+				(const uint8_t *)"sec-websocket-protocol:",
+				(const uint8_t *)name, (int)strlen(name),
+				(uint8_t **)&args->p,
+				(uint8_t *)args->p + args->max_len);
+	}
+
+	case LWS_CALLBACK_ESTABLISHED:
+		heard++;
+		lws_callback_on_writable(wsi);
+		return 0;
+
+	case LWS_CALLBACK_SERVER_WRITEABLE:
+		memcpy(p, "ws open", 7);
+		return lws_write(wsi, p, 7, LWS_WRITE_TEXT) != 7;
 
 	case LWS_CALLBACK_HTTP:
 		heard++;
@@ -393,6 +463,10 @@ compose(const struct leg *l)
 	if (l->protocol)
 		n += hpack_custom(block + n, ":protocol", l->protocol);
 	n += hpack_literal(block + n, 1 /* :authority */, "x");
+	if (l->offer) {
+		n += hpack_custom(block + n, "sec-websocket-version", "13");
+		n += hpack_custom(block + n, "sec-websocket-protocol", l->offer);
+	}
 	if (l->custom) {
 		n += hpack_custom(block + n, "x-a", "1");
 		n += hpack_custom(block + n, "x-b", "22");
@@ -560,7 +634,8 @@ next_leg(lws_sorted_usec_list_t *sul)
 	i.port = port + (legs[cur].h1 ? 0 : 2) + legs[cur].any +
 		 (legs[cur].no_ext ? 2 : 0) +
 		 (legs[cur].raw ? (legs[cur].h1 ? 5 : 4) : 0) +
-		 (legs[cur].upg ? 7 : 0);
+		 (legs[cur].upg ? 7 : 0) +
+		 (legs[cur].sub ? (legs[cur].h1 ? 8 : 7) : 0);
 	i.method = "RAW";
 	i.local_protocol_name = "peer";
 
@@ -586,7 +661,7 @@ int main(int argc, const char **argv)
 {
 	static const char * const names[] = { "h1", "h1-any", "h2", "h2-any",
 						"h2-no-ext", "h1-raw", "h2-raw",
-						"h1-upg" };
+						"h1-upg", "h1-sub", "h2-sub" };
 	struct lws_context_creation_info info;
 	const char *p;
 	int n = 0;
@@ -627,8 +702,9 @@ int main(int argc, const char **argv)
 		info.no_extended_connect = n == 4;
 		info.server_raw_uri = n == 5 || n == 6;
 		info.server_upgrade_optional = n == 7;
+		info.server_app_subprotocol = n >= 8;
 		info.options = LWS_SERVER_OPTION_EXPLICIT_VHOSTS;
-		if (n >= 2 && n != 5 && n != 7)
+		if (n >= 2 && n != 5 && n != 7 && n != 8)
 			info.options |= LWS_SERVER_OPTION_H2_PRIOR_KNOWLEDGE;
 		if (!lws_create_vhost(context, &info)) {
 			lwsl_err("Failed to create server vhost\n");

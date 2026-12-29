@@ -1631,6 +1631,19 @@ struct lws_context_creation_info {
 	 * the upgrade is possible, and returning > 0 from it means that the app
 	 * doesn't want it, not that the app has answered. */
 
+	uint8_t				server_app_subprotocol;
+	/**< VHOST: who chooses from the subprotocols a ws client offers.
+	 *
+	 * 0, the default: lws does, the first that is the name of one of the
+	 * vhost's protocols, which then handles the connection.  If there is none,
+	 * the client is refused with a 400.
+	 *
+	 * 1: the app does, or nobody, which RFC 6455 4.2.2 allows.  Whatever the
+	 * client offers, the vhost's default protocol handles the connection, and
+	 * the only Sec-WebSocket-Protocol: the client gets is one that the app adds
+	 * in LWS_CALLBACK_ADD_HEADERS.  The offer is still there then, as
+	 * WSI_TOKEN_PROTOCOL: a client that made none must not get one. */
+
 	uint8_t				connect_timeout_tls;
 	/**< VHOST: how long the tls handshake of a client connection may take.
 	 *

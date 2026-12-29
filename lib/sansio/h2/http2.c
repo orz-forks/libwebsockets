@@ -4808,7 +4808,8 @@ lws_h2_ws_handshake(struct lws *wsi)
 	if (lws_add_http_header_status(wsi, HTTP_STATUS_OK, &p, end))
 		return -1;
 
-	if (lws_hdr_total_length(wsi, WSI_TOKEN_PROTOCOL) > 64)
+	if (!wsi->a.vhost->server_app_subprotocol &&
+	    lws_hdr_total_length(wsi, WSI_TOKEN_PROTOCOL) > 64)
 		return -1;
 
 	if (wsi->proxied_ws_parent && lws_get_child(wsi)) {
@@ -4824,8 +4825,10 @@ lws_h2_ws_handshake(struct lws *wsi)
 	} else {
 
 		/* we can only return the protocol header if:
-		 *  - one came in, and ... */
-		if (lws_hdr_total_length(wsi, WSI_TOKEN_PROTOCOL) &&
+		 *  - it's for us to choose, and ... */
+		if (!wsi->a.vhost->server_app_subprotocol &&
+		    /*  - one came in, and ... */
+		    lws_hdr_total_length(wsi, WSI_TOKEN_PROTOCOL) &&
 		    /*  - it is not an empty string */
 		    wsi->a.protocol->name && wsi->a.protocol->name[0]) {
 

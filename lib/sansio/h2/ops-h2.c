@@ -822,7 +822,7 @@ rops_destroy_role_h2(struct lws *wsi)
 #if defined(LWS_WITH_CLIENT)
 			lws_sul_cancel(&wsi->h2.h2n->sul_calm);
 #endif
-			lws_free(wsi->h2.h2n->sid_tbl);
+			lws_mux_sids_destroy(&wsi->h2.h2n->sids);
 			lws_free_set_NULL(wsi->h2.h2n);
 		}
 	}

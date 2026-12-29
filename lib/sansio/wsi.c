@@ -2444,6 +2444,93 @@ void lws_wsi_mux_child_remove(struct lws *wsi) {
 	wsi->mux.parent_wsi = NULL;
 }
 
+static struct lws **
+lws_mux_sid_slot(struct lws_mux_sids *s, uint64_t sid)
+{
+	if (!s->tbl)
+		return &s->min[(sid >> s->shift) & (LWS_MUX_SID_SLOTS_MIN - 1)];
+
+	return &s->tbl[(sid >> s->shift) & (s->slots - 1)];
+}
+
+static void
+lws_mux_sid_link(struct lws_mux_sids *s, struct lws *wsi)
+{
+	struct lws **slot = lws_mux_sid_slot(s, wsi->mux.my_sid);
+
+	wsi->mux.sid_next = *slot;
+	*slot = wsi;
+}
+
+/* wsi, a stream, has its id: frames for that find it from now on */
+
+void
+lws_mux_sid_add(struct lws_mux_sids *s, struct lws *wsi)
+{
+	uint32_t n, slots = s->tbl ? s->slots : LWS_MUX_SID_SLOTS_MIN;
+
+	if (s->count >= slots) {
+		struct lws **was = s->tbl ? s->tbl : s->min,
+			   **tbl = lws_zalloc(sizeof(*tbl) * slots * 2,
+					      "mux sids");
+
+		/* without the memory, looking one up takes longer, no more */
+		if (tbl) {
+			s->tbl = tbl;
+			s->slots = slots * 2;
+
+			for (n = 0; n < slots; n++)
+				while (was[n]) {
+					struct lws *w = was[n];
+
+					was[n] = w->mux.sid_next;
+					lws_mux_sid_link(s, w);
+				}
+
+			if (was != s->min)
+				lws_free(was);
+		}
+	}
+
+	lws_mux_sid_link(s, wsi);
+	s->count++;
+}
+
+/* wsi leaves its connection.  It may never have had an id */
+
+void
+lws_mux_sid_remove(struct lws_mux_sids *s, struct lws *wsi)
+{
+	struct lws **pw = lws_mux_sid_slot(s, wsi->mux.my_sid);
+
+	while (*pw && *pw != wsi)
+		pw = &(*pw)->mux.sid_next;
+
+	if (!*pw)
+		return;
+
+	*pw = wsi->mux.sid_next;
+	wsi->mux.sid_next = NULL;
+	s->count--;
+}
+
+struct lws *
+lws_mux_sid_find(struct lws_mux_sids *s, uint64_t sid)
+{
+	struct lws *wsi = *lws_mux_sid_slot(s, sid);
+
+	while (wsi && wsi->mux.my_sid != sid)
+		wsi = wsi->mux.sid_next;
+
+	return wsi;
+}
+
+void
+lws_mux_sids_destroy(struct lws_mux_sids *s)
+{
+	lws_free_set_NULL(s->tbl);
+}
+
 void lws_wsi_mux_insert(struct lws *wsi, struct lws *parent_wsi,
 		uint64_t sid) {
 	lwsl_wsi_info(wsi, "par %s: assign sid %llu (curr %llu)", lws_wsi_tag(parent_wsi),
@@ -2473,7 +2560,12 @@ void lws_wsi_mux_insert(struct lws *wsi, struct lws *parent_wsi,
 
 #if defined(LWS_ROLE_H2)
 	if (sid && parent_wsi->h2.h2n)
-		lws_h2_sid_add(parent_wsi, wsi);
+		lws_mux_sid_add(&parent_wsi->h2.h2n->sids, wsi);
+#endif
+#if defined(LWS_ROLE_QUIC)
+	/* 0 is an id like any other there.  A listener has connections */
+	if (parent_wsi->quic.qn)
+		lws_mux_sid_add(&parent_wsi->quic.qn->sids, wsi);
 #endif
 }
 
@@ -2566,9 +2658,13 @@ void lws_wsi_mux_sibling_disconnect(struct lws *wsi) {
 
 #if defined(LWS_ROLE_H2)
 	if (wsi->mux.parent_wsi->h2.h2n)
-		lws_h2_sid_remove(wsi->mux.parent_wsi, wsi);
+		lws_mux_sid_remove(&wsi->mux.parent_wsi->h2.h2n->sids, wsi);
 	/* it still goes, but if wsi joins another connection it isn't for that */
 	wsi->h2.pps_window = NULL;
+#endif
+#if defined(LWS_ROLE_QUIC)
+	if (wsi->mux.parent_wsi->quic.qn)
+		lws_mux_sid_remove(&wsi->mux.parent_wsi->quic.qn->sids, wsi);
 #endif
 	lwsl_wsi_debug(wsi, " disentangled from mux parent %s",
 		       lws_wsi_tag(wsi->mux.parent_wsi));

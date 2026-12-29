@@ -1720,7 +1720,7 @@ lws_h3_create_unidi_stream(struct lws *nwsi, uint8_t type)
 	cwsi->quic.qs->last_rx_update_us = lws_wsi_now(cwsi);
 
 	/* We're doing client unidi streams */
-	lws_wsi_mux_insert(cwsi, nwsi, (unsigned int)qn->next_stream_id_unidi_local);
+	lws_wsi_mux_insert(cwsi, nwsi, qn->next_stream_id_unidi_local);
 	qn->next_stream_id_unidi_local += 4;
 
 	cwsi->h3.h3n = nwsi->h3.h3n;
@@ -4644,7 +4644,7 @@ lws_wsi_h3_adopt(struct lws *parent_wsi, struct lws *wsi)
 	if (!qn->is_server && qn->early_data_status == LWS_0RTT_STATUS_ATTEMPTED)
 		wsi->quic.qs->opted_into_early_data = 1;
 
-	lws_wsi_mux_insert(wsi, nwsi, (unsigned int)sid);
+	lws_wsi_mux_insert(wsi, nwsi, sid);
 
 	/* Initialize flow control credits */
 	int32_t init_cr = nwsi->txc.manual_initial_tx_credit;

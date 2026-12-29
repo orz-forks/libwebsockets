@@ -33,6 +33,25 @@
  * Generic pieces needed to manage muxable stream protocols like h2
  */
 
+/*
+ * The streams of a connection that have an id, by that: every frame names one,
+ * and there may be thousands.  The table doubles as they fill it, tbl is NULL
+ * while the few slots here do.
+ */
+#define LWS_MUX_SID_SLOTS_MIN 16
+
+struct lws_mux_sids {
+	struct lws		*min[LWS_MUX_SID_SLOTS_MIN];
+	struct lws		**tbl;
+	uint32_t		slots; /* of tbl */
+	uint32_t		count;
+	/*
+	 * the low bits of an id that say what kind of stream it is: without
+	 * them, ids given out in order spread evenly as they are
+	 */
+	uint8_t			shift;
+};
+
 struct lws_muxable {
 	struct lws		*parent_wsi;
 
@@ -68,7 +87,7 @@ struct lws_muxable {
 	 * (truncated) id.  uint64_t holds both with room to spare.
 	 */
 	uint64_t		my_sid;
-	struct lws		*sid_next; /* h2: same slot of h2n's sid_tbl */
+	struct lws		*sid_next; /* same slot of the parent's lws_mux_sids */
 
 	uint32_t		highest_sid;
 
@@ -1022,6 +1041,15 @@ lws_stub_destroy_all_on_vhost(struct lws_vhost *vh);
 /* Number of mux children on wsi (kept in child_list_owner.count). */
 #define lws_wsi_mux_child_count(_wsi) \
 	((unsigned int)lws_dll2_count(&(_wsi)->mux.child_list_owner))
+
+void
+lws_mux_sid_add(struct lws_mux_sids *s, struct lws *wsi);
+void
+lws_mux_sid_remove(struct lws_mux_sids *s, struct lws *wsi);
+struct lws *
+lws_mux_sid_find(struct lws_mux_sids *s, uint64_t sid);
+void
+lws_mux_sids_destroy(struct lws_mux_sids *s);
 
 void
 lws_wsi_mux_insert(struct lws *wsi, struct lws *parent_wsi, uint64_t sid);

@@ -3025,6 +3025,7 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 		}
 
 		nwsi->quic.qn->nwsi = nwsi;
+		nwsi->quic.qn->sids.shift = LWS_QUIC_SID_SHIFT;
 		nwsi->quic.qn->is_server = 1;
 		nwsi->quic.qn->next_stream_id_bidi_local = 1;
 		nwsi->quic.qn->next_stream_id_unidi_local = 3;
@@ -6706,6 +6707,7 @@ rops_client_bind_quic(struct lws *wsi, const struct lws_client_connect_info *i)
 		}
 
 		wsi->quic.qn->nwsi = wsi;
+		wsi->quic.qn->sids.shift = LWS_QUIC_SID_SHIFT;
 		wsi->quic.qn->is_server = 0;
 		wsi->quic.qn->next_stream_id_bidi_local = 0;
 		wsi->quic.qn->next_stream_id_unidi_local = 2;
@@ -7683,6 +7685,7 @@ lws_quic_netconn_destroy(struct lws_quic_netconn **pqn)
 	if (qn->cc_state)
 		lws_free_set_NULL(qn->cc_state);
 
+	lws_mux_sids_destroy(&qn->sids);
 	lws_quic_idtr_destroy(&qn->peer_opened[0]);
 	lws_quic_idtr_destroy(&qn->peer_opened[1]);
 

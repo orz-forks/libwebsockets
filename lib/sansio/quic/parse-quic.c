@@ -908,38 +908,10 @@ lws_quic_peer_initial_stream_cr(const struct lws_quic_netconn *qn, int bidi,
 struct lws *
 lws_quic_stream_find(struct lws *nwsi, uint64_t stream_id)
 {
-	struct lws_quic_netconn *qn = nwsi ? nwsi->quic.qn : NULL;
-
-	if (!qn) {
-		if (nwsi) {
-			lws_start_foreach_dll(struct lws_dll2 *, d,
-					lws_dll2_get_head(&nwsi->mux.child_list_owner)) {
-				struct lws *w = lws_container_of(d, struct lws,
-								 mux.sibling_list);
-				if (w->quic.qs && w->quic.qs->stream_id == stream_id)
-					return w;
-				if ((uint64_t)w->mux.my_sid == stream_id)
-					return w;
-			}
-			lws_end_foreach_dll(d);
-		}
+	if (!nwsi || !nwsi->quic.qn)
 		return NULL;
-	}
 
-	if (qn->nwsi) {
-		lws_start_foreach_dll(struct lws_dll2 *, d,
-				lws_dll2_get_head(&qn->nwsi->mux.child_list_owner)) {
-			struct lws *w = lws_container_of(d, struct lws,
-							 mux.sibling_list);
-			if (w->quic.qs && w->quic.qs->stream_id == stream_id)
-				return w;
-			if ((uint64_t)w->mux.my_sid == stream_id)
-				return w;
-		}
-		lws_end_foreach_dll(d);
-	}
-
-	return NULL;
+	return lws_mux_sid_find(&nwsi->quic.qn->sids, stream_id);
 }
 
 /*
@@ -1549,34 +1521,27 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 				}
 			}
 
-			lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-					lws_dll2_get_head(&nwsi->mux.child_list_owner)) {
-				struct lws *child = lws_container_of(d, struct lws,
-								     mux.sibling_list);
-				if ((uint64_t)child->mux.my_sid == stream_id) {
-					lwsl_wsi_notice(child, "QUIC RX: Stream closed by peer via RESET_STREAM");
+			if (wsi_child) {
+				lwsl_wsi_notice(wsi_child, "QUIC RX: Stream closed by peer via RESET_STREAM");
 #if defined(LWS_ROLE_H3)
-					if (child->role_ops == &role_ops_h3 && child->quic.qs && child->quic.qs->is_unidirectional) {
-						if (child->h3.type_set && (child->h3.stream_type == 0x00 || child->h3.stream_type == 0x02 || child->h3.stream_type == 0x03)) {
-							lws_quic_enter_closing_state(nwsi, 0x0104 /* LWS_H3_CLOSED_CRITICAL_STREAM */, 0, 1);
-							return -1;
-						}
+				if (wsi_child->role_ops == &role_ops_h3 && wsi_child->quic.qs && wsi_child->quic.qs->is_unidirectional) {
+					if (wsi_child->h3.type_set && (wsi_child->h3.stream_type == 0x00 || wsi_child->h3.stream_type == 0x02 || wsi_child->h3.stream_type == 0x03)) {
+						lws_quic_enter_closing_state(nwsi, 0x0104 /* LWS_H3_CLOSED_CRITICAL_STREAM */, 0, 1);
+						return -1;
 					}
-#endif
-					/*
-					 * A request reset before we answered
-					 * it counts against the connection
-					 * (G-647)
-					 */
-					over = lws_quic_reset_budget_spend(nwsi, child);
-					lws_quic_note_refused(child, app_err_code);
-					lws_wsi_close_cause_set(child,
-						"peer reset stream, error",
-						(int)app_err_code);
-					lws_close_free_wsi(child, LWS_CLOSE_STATUS_ABNORMAL_CLOSE, "quic reset stream");
-					break;
 				}
-			} lws_end_foreach_dll_safe(d, d1);
+#endif
+				/*
+				 * A request reset before we answered it counts
+				 * against the connection (G-647)
+				 */
+				over = lws_quic_reset_budget_spend(nwsi, wsi_child);
+				lws_quic_note_refused(wsi_child, app_err_code);
+				lws_wsi_close_cause_set(wsi_child,
+					"peer reset stream, error",
+					(int)app_err_code);
+				lws_close_free_wsi(wsi_child, LWS_CLOSE_STATUS_ABNORMAL_CLOSE, "quic reset stream");
+			}
 			if (over)
 				/* closing with H3_EXCESSIVE_LOAD */
 				return -1;
@@ -1703,34 +1668,27 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 			if (!consumed) return -1;
 			pos += consumed;
 			lwsl_wsi_info(nwsi, "QUIC RX: Parsed STOP_SENDING! stream_id %llu", (unsigned long long)stream_id);
-			lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-					lws_dll2_get_head(&nwsi->mux.child_list_owner)) {
-				struct lws *child = lws_container_of(d, struct lws,
-								     mux.sibling_list);
-				if ((uint64_t)child->mux.my_sid == stream_id) {
-					lwsl_wsi_notice(child, "QUIC RX: Stream closed by peer via STOP_SENDING");
-					/*
-					 * Our queued frames for the stream
-					 * count as buffered out, so a normal
-					 * close would flush before closing:
-					 * sending the peer, ahead of every
-					 * later stream's frames, up to a whole
-					 * flow control window of data it just
-					 * told us it doesn't want.  Close it
-					 * without the flush, so the cleanup
-					 * purges them and sends RESET_STREAM
-					 */
-					lwsi_set_skt_unusable(child, 1);
-					/* as for RESET_STREAM (G-647) */
-					over = lws_quic_reset_budget_spend(nwsi, child);
-					lws_quic_note_refused(child, app_err_code);
-					lws_wsi_close_cause_set(child,
-						"peer stopped reading, error",
-						(int)app_err_code);
-					lws_close_free_wsi(child, LWS_CLOSE_STATUS_ABNORMAL_CLOSE, "quic stop sending");
-					break;
-				}
-			} lws_end_foreach_dll_safe(d, d1);
+			if (wsi_child) {
+				lwsl_wsi_notice(wsi_child, "QUIC RX: Stream closed by peer via STOP_SENDING");
+				/*
+				 * Our queued frames for the stream count as
+				 * buffered out, so a normal close would flush
+				 * before closing: sending the peer, ahead of
+				 * every later stream's frames, up to a whole
+				 * flow control window of data it just told us
+				 * it doesn't want.  Close it without the flush,
+				 * so the cleanup purges them and sends
+				 * RESET_STREAM
+				 */
+				lwsi_set_skt_unusable(wsi_child, 1);
+				/* as for RESET_STREAM (G-647) */
+				over = lws_quic_reset_budget_spend(nwsi, wsi_child);
+				lws_quic_note_refused(wsi_child, app_err_code);
+				lws_wsi_close_cause_set(wsi_child,
+					"peer stopped reading, error",
+					(int)app_err_code);
+				lws_close_free_wsi(wsi_child, LWS_CLOSE_STATUS_ABNORMAL_CLOSE, "quic stop sending");
+			}
 			if (over)
 				/* closing with H3_EXCESSIVE_LOAD */
 				return -1;

@@ -555,8 +555,12 @@ struct lws_quic_early_pkt {
 /* what the quic_ack_delay_over fault adds to the ACK Delay we report, in us */
 #define LWS_QUIC_FI_ACK_DELAY_OVER_US (10 * LWS_US_PER_MS)
 
+/* who opened a stream, and if it's one-way (RFC 9000 2.1) */
+#define LWS_QUIC_SID_SHIFT 2
+
 struct lws_quic_netconn {
 	struct lws		*nwsi; /* the parent UDP network wsi */
+	struct lws_mux_sids	sids;
 	/*
 	 * a server connection is on the pt's quic_halfopen while its handshake
 	 * is not done, then on its quic_established

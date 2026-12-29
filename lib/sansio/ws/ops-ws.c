@@ -196,6 +196,16 @@ lws_ws_tx_room(struct lws *wsi)
 		_lws_validity_confirmed_role(wsi);
 }
 
+void
+lws_ws_tx_progress(struct lws *wsi, size_t len)
+{
+	if (lwsi_state(wsi) != LRS_ESTABLISHED && !lws_ws_close_answer_held(wsi))
+		return;
+
+	wsi->a.protocol->callback(wsi, LWS_CALLBACK_WS_TX_PROGRESS,
+				  wsi->user_space, NULL, len);
+}
+
 #if defined(LWS_ROLE_H2) || defined(LWS_ROLE_QUIC)
 /*
  * A ws stream carried on a mux connection (RFC 8441 over h2, RFC 9220 over

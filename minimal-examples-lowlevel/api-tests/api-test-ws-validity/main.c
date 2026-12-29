@@ -15,7 +15,8 @@
  *    before it, for longer than there is to answer it (on Linux, where a socket
  *    on localhost holds about 2MB).  They must not be hung up on: with messages
  *    much bigger than what is sent at once, which go in parts, and with
- *    messages that always go whole.
+ *    messages that always go whole.  For the big ones the server has to hear
+ *    with LWS_CALLBACK_WS_TX_PROGRESS that their parts go.
  *
  *  - "stopped" is sent as much, reads some of it, then nothing any more: it must
  *    be hung up on, though not before it stopped.
@@ -61,6 +62,7 @@ static struct conn {
 	struct lws		*wsi_srv;
 	int			due;		/* a message is to go */
 	size_t			sent;
+	size_t			progress;
 	lws_usec_t		us_closed;
 	char			cause[64];
 
@@ -106,10 +108,10 @@ leg_done(struct conn *c, const char *problem)
 	if (problem)
 		bad = 1;
 
-	lwsl_user("%s: %s: %s (sent %lu, got %lu, cause '%s')\n",
+	lwsl_user("%s: %s: %s (sent %lu, got %lu, progress %lu, cause '%s')\n",
 		  __func__, c->leg->name, problem ? problem : "ok",
 		  (unsigned long)c->sent, (unsigned long)c->got,
-		  c->cause);
+		  (unsigned long)c->progress, c->cause);
 
 	if (!--open_legs) {
 		result = bad;
@@ -224,6 +226,12 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 			lws_callback_on_writable(wsi);
 		break;
 
+	case LWS_CALLBACK_WS_TX_PROGRESS:
+		if (!len)
+			bad = 1;
+		c->progress += len;
+		break;
+
 	case LWS_CALLBACK_CLOSED:
 		lws_wsi_close_cause(wsi, c->cause, sizeof(c->cause));
 		server_closed(c);
@@ -258,7 +266,9 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 			lws_rx_flow_control(wsi, 0);
 
 		if (c->leg->survives && c->got >= c->leg->reads)
-			leg_done(c, NULL);
+			leg_done(c, c->leg->msg > sizeof(buf) / 2 &&
+				    !c->progress ? "no progress reported" :
+						   NULL);
 		break;
 
 	case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:

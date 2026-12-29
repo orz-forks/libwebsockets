@@ -235,6 +235,10 @@ lws_ws_close_answer_held(struct lws *wsi);
 void
 lws_ws_tx_room(struct lws *wsi);
 
+/* len more bytes of an earlier partial send have gone */
+void
+lws_ws_tx_progress(struct lws *wsi, size_t len);
+
 #if defined(LWS_ROLE_H2) || defined(LWS_ROLE_QUIC)
 int
 lws_ws_mux_child_pollout(struct lws *w);

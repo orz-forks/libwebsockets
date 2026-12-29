@@ -259,6 +259,10 @@ lws_io_tx_push(struct lws *wsi, unsigned char *buf, size_t len)
 			 */
 			lws_http_response_progress(wsi);
 #endif
+#if defined(LWS_ROLE_WS)
+			if (lwsi_role_ws(wsi) && !wsi->mux_substream)
+				lws_ws_tx_progress(wsi, m);
+#endif
 		}
 
 		if (!lws_has_buflist_out(wsi)) {

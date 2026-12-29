@@ -1102,6 +1102,16 @@ enum lws_callback_reasons {
 	 * The connection closes now, whatever you return.  One that closes
 	 * with neither of the two callbacks had no closing handshake. */
 
+	LWS_CALLBACK_WS_TX_PROGRESS					= 223,
+	/**< A ws connection that owns its socket (so not one over h2 or h3) has
+	 * sent len more bytes of an earlier lws_write() that could not go at
+	 * once.  Your next writeable callback only comes when all of it has
+	 * gone, which on a slow link can take long for a big message.  So if
+	 * you limit with lws_set_timeout() how long the peer may take nothing,
+	 * start the time again from here.  The return value is ignored.  This
+	 * only comes while you can still send messages: once the closing
+	 * handshake has begun, lws limits its time itself. */
+
 	/****** add new things just above ---^ ******/
 
 	LWS_CALLBACK_USER = 1000,

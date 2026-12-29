@@ -471,7 +471,6 @@ struct lws_quic_stream {
 	uint8_t			is_unidirectional:1;
 	uint8_t			is_server_initiated:1;
 	uint8_t			opted_into_early_data:1;
-	uint8_t			close_after_rx:1;
 	uint8_t			abandon:1; /* the app refused the stream: close
 					    * it without waiting for our own
 					    * in-flight frames to be acked */
@@ -561,6 +560,8 @@ struct lws_quic_early_pkt {
 struct lws_quic_netconn {
 	struct lws		*nwsi; /* the parent UDP network wsi */
 	struct lws_mux_sids	sids;
+	/* those of its streams to close once what is going on is over */
+	lws_dll2_owner_t	close_owner;
 	/*
 	 * a server connection is on the pt's quic_halfopen while its handshake
 	 * is not done, then on its quic_established
@@ -1207,6 +1208,8 @@ lws_quic_rx_held_destroy(struct lws_quic_rx_held *h);
 
 void
 lws_quic_stream_cleanup(struct lws *wsi);
+void
+lws_quic_stream_close_later(struct lws *wsi, int abandon);
 
 /* tell the peer the stream limit _local we will give it now */
 void
@@ -1314,6 +1317,11 @@ struct _lws_quic_related {
 	/* a listener's tx pass: its replies, then its connections' packets */
 	lws_dll2_owner_t tx_replies;
 	struct lws *tx_cur; /* the connection whose packet IO has in hand */
+	/*
+	 * on its connection's close_owner: it gets nothing more delivered, and
+	 * closes after this rx or tx pass, see lws_quic_close_streams()
+	 */
+	lws_dll2_t close_list;
 	/* a listener's Stateless Resets in this second, from sr_window_us */
 	lws_usec_t sr_window_us;
 	uint16_t sr_sent;

@@ -454,9 +454,9 @@ oom:
  * Returns 0 if the stream is still there and wants more, nonzero if the
  * caller must stop touching wsi_child / qs: either the callback returned
  * nonzero (the lws way to ask for the stream to be closed, honoured after
- * this rx pass completes via close_after_rx) or the callback closed the
- * stream itself synchronously, in which case qs and any buffered chunks
- * are already freed.
+ * this rx pass completes, see lws_quic_stream_close_later()) or the callback
+ * closed the stream itself synchronously, in which case qs and any buffered
+ * chunks are already freed.
  */
 static int
 lws_quic_rx_deliver_protocol(struct lws *nwsi, struct lws *wsi_child,
@@ -483,8 +483,7 @@ lws_quic_rx_deliver_protocol(struct lws *nwsi, struct lws *wsi_child,
 
 	if (n) {
 		lwsl_wsi_info(wsi_child, "QUIC RX: protocol asked to close stream");
-		qs->close_after_rx = 1;
-		qs->abandon = 1;
+		lws_quic_stream_close_later(wsi_child, 1);
 		return 1;
 	}
 
@@ -517,8 +516,8 @@ lws_quic_stream_is_h3(const struct lws *wsi_child)
  * the h3 layer closed the stream (or whole connection) itself, or the
  * http-level callback refused the data and wants the stream closed, the same
  * as the raw-protocol case above: it must be honoured via
- * close_after_rx, not just dropped, or an SS returning DISCONNECT_ME from
- * its rx on an h3 stream never sees DISCONNECTED.
+ * lws_quic_stream_close_later(), not just dropped, or an SS returning
+ * DISCONNECT_ME from its rx on an h3 stream never sees DISCONNECTED.
  */
 int
 lws_quic_rx_h3_wants_close(struct lws *nwsi, struct lws *wsi_child,
@@ -537,8 +536,7 @@ lws_quic_rx_h3_wants_close(struct lws *nwsi, struct lws *wsi_child,
 		return 1;
 
 	lwsl_wsi_info(wsi_child, "QUIC RX: h3 asked to close stream");
-	qs->close_after_rx = 1;
-	qs->abandon = 1;
+	lws_quic_stream_close_later(wsi_child, 1);
 
 	return 1;
 }
@@ -679,7 +677,7 @@ lws_quic_rx_fin_raw(struct lws *wsi, struct lws_quic_stream *qs)
 	}
 
 	lwsl_wsi_info(wsi, "stream finished, closing after rx");
-	qs->close_after_rx = 1;
+	lws_quic_stream_close_later(wsi, 0);
 }
 
 /*
@@ -852,7 +850,7 @@ lws_quic_rx_reassemble(struct lws *nwsi, struct lws *wsi_child, struct lws_quic_
 				/*
 				 * The wsi was closed and freed (its cleanup
 				 * freed everything held, including c), or is
-				 * flagged close_after_rx.  Either way we must
+				 * to be closed after this rx.  Either way we must
 				 * not touch c, qs or h any more.
 				 */
 				return;
@@ -1990,7 +1988,8 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 					if (n && wsi_session) {
 						lwsl_wsi_info(wsi_session, "QUIC RX: protocol asked to close WT session");
 						if (wsi_session->quic.qs)
-							wsi_session->quic.qs->close_after_rx = 1;
+							lws_quic_stream_close_later(
+								wsi_session, 0);
 					}
 				}
 			}
@@ -2265,7 +2264,8 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 					 * more deliveries; it is closed once this rx
 					 * pass completes.
 					 */
-					if ((len || fin) && !wsi_child->quic.qs->close_after_rx) {
+					if ((len || fin) &&
+					    lws_dll2_is_detached(&wsi_child->quic.close_list)) {
 						lws_quic_rx_reassemble(nwsi, wsi_child, wsi_child->quic.qs,
 							       offset, &payload[pos], (size_t)len, 0, level);
 					}

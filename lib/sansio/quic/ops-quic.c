@@ -1078,6 +1078,53 @@ lws_quic_client_probe_preferred_address(struct lws *nwsi,
 }
 
 /*
+ * The stream is finished, or if abandon, its protocol refused it: it closes
+ * once the rx or tx pass that is going on is over
+ */
+void
+lws_quic_stream_close_later(struct lws *wsi, int abandon)
+{
+	struct lws *nwsi = lws_get_quic_network_wsi(wsi);
+
+	if (abandon)
+		wsi->quic.qs->abandon = 1;
+
+	if (nwsi && nwsi->quic.qn &&
+	    lws_dll2_is_detached(&wsi->quic.close_list))
+		lws_dll2_add_tail(&wsi->quic.close_list,
+				  &nwsi->quic.qn->close_owner);
+}
+
+/*
+ * The pass is over: close the streams that asked for it meanwhile.  Closing
+ * one may have the user close others of them, or ask for more to be closed,
+ * which waits for the next pass.
+ *
+ * Each only comes here once: a close that defers (flushing) must not be started
+ * again on every packet, its own timeout or drain completes it.  And a stream
+ * the app refused doesn't wait for its own in-flight frames to be acked (its
+ * request HEADERS, which kept it flushing for seconds and re-closing 200 times
+ * a second meanwhile): it is abandoned, RESET / STOP_SENDING do the rest.
+ */
+static void
+lws_quic_close_streams(struct lws *nwsi, const char *why)
+{
+	lws_dll2_owner_t *o = &nwsi->quic.qn->close_owner;
+	uint32_t n = o->count;
+
+	while (n-- && o->head) {
+		struct lws *w = lws_container_of(o->head, struct lws,
+						 quic.close_list);
+
+		lwsl_wsi_info(w, "%s", why);
+		lws_dll2_remove(&w->quic.close_list);
+		if (w->quic.qs->abandon)
+			lwsi_set_skt_unusable(w, 1);
+		lws_close_free_wsi(w, LWS_CLOSE_STATUS_NOSTATUS, why);
+	}
+}
+
+/*
  * Find a server connection on this listener by DCID: either the CID we
  * allocated for the connection, the original client DCID (it may not have
  * switched yet), or the preferred_address CID we advertised (RFC 9000 9.6).
@@ -1832,6 +1879,12 @@ lws_quic_ack_end(struct lws *nwsi, struct lws_quic_ack_walk *aw)
 	lws_usec_t rtt = aw->rtt_largest ? aw->rtt_largest : aw->rtt;
 
 	if (aw->acked) {
+		/*
+		 * ACKs open the congestion window.  The connection's turn is
+		 * also that of its streams that were stalled by the
+		 * application-layer pacing throttle in rops_tx_credit_quic(),
+		 * so they can generate more application data.
+		 */
 		lws_callback_on_writable(nwsi);
 		qn->pto_count = 0;
 
@@ -1930,24 +1983,6 @@ lws_quic_ack_end(struct lws *nwsi, struct lws_quic_ack_walk *aw)
 				    qn->in_flight[LWS_QUIC_LEVEL_APP].count,
 				    qn->pending_tx[LWS_QUIC_LEVEL_APP].count,
 				    (int)(qn->cc_ops && qn->cc_ops->can_send ? !qn->cc_ops->can_send(nwsi, 1000) : 0));
-		}
-
-
-		/*
-		 * ACKs opened the congestion window. Child streams may have
-		 * been stalled by the application-layer pacing throttle in
-		 * rops_tx_credit_quic() (64KB pending_tx cap). Wake them up
-		 * so they can generate more application data.
-		 */
-		{
-			lws_start_foreach_dll(struct lws_dll2 *, d,
-					      lws_dll2_get_head(&nwsi->mux.child_list_owner)) {
-				struct lws *w = lws_container_of(d, struct lws,
-								 mux.sibling_list);
-				if (w->mux.requested_POLLOUT)
-					lws_callback_on_writable(w);
-			}
-			lws_end_foreach_dll(d);
 		}
 	}
 
@@ -4240,48 +4275,9 @@ tp_ok:
 			 * here on non-probing packets.
 			 */
 
-			/*
-			 * The user RECEIVE callback that ran during parse_frames
-			 * above may have synchronously closed (and freed) an
-			 * arbitrary sibling stream via lws_wsi_close(..,
-			 * LWS_TO_KILL_SYNC).  The dll2 _safe iterator caches the
-			 * next node before the body, and lws_close_free_wsi()
-			 * detaches the child via lws_wsi_mux_sibling_disconnect()
-			 * (-> lws_dll2_remove), so the cached next stays valid.
-			 */
-			if (nwsi) {
-				lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-						lws_dll2_get_head(&nwsi->mux.child_list_owner)) {
-					struct lws *w = lws_container_of(d,
-							struct lws, mux.sibling_list);
-
-					if (w->quic.qs && w->quic.qs->close_after_rx) {
-						lwsl_wsi_info(w, "QUIC RX Post-Processing: Closing stream WSI");
-						/*
-						 * Once: a close that defers
-						 * (flushing) must not be
-						 * started again on every
-						 * packet, its own timeout or
-						 * drain completes it.  And a
-						 * stream the app refused
-						 * doesn't wait for its own
-						 * in-flight frames to be acked
-						 * (its request HEADERS, which
-						 * kept it flushing for seconds
-						 * and re-closing 200 times a
-						 * second meanwhile): it is
-						 * abandoned, RESET / STOP_SENDING
-						 * do the rest
-						 */
-						w->quic.qs->close_after_rx = 0;
-						if (w->quic.qs->abandon)
-							lwsi_set_skt_unusable(w, 1);
-						lws_close_free_wsi(w,
-							LWS_CLOSE_STATUS_NOSTATUS,
-							"quic post rx stream close");
-					}
-				} lws_end_foreach_dll_safe(d, d1);
-			}
+			if (nwsi && nwsi->quic.qn)
+				lws_quic_close_streams(nwsi,
+						"quic post rx stream close");
 
 			/*
 			 * A packet that authenticated and parsed is activity:
@@ -5971,16 +5967,9 @@ lws_quic_packet_sent(struct lws *wsi, const struct lws_quic_tx_pkt *tp, int n)
 	 * has shrunk. We MUST wake up the child streams because they may have
 	 * been stalled by the application-layer pacing throttle in tx_credit!
 	 */
-	if (tp->level == LWS_QUIC_LEVEL_APP) {
-		lws_start_foreach_dll(struct lws_dll2 *, d,
-				lws_dll2_get_head(&wsi->mux.child_list_owner)) {
-			struct lws *w = lws_container_of(d, struct lws,
-							 mux.sibling_list);
-			if (w->mux.requested_POLLOUT)
-				lws_callback_on_writable(w);
-		}
-		lws_end_foreach_dll(d);
-	}
+	if (tp->level == LWS_QUIC_LEVEL_APP &&
+	    !lws_dll2_is_empty(&wsi->mux.pollout_owner))
+		lws_callback_on_writable(wsi);
 
 	return 0;
 }
@@ -6208,13 +6197,12 @@ static int
 lws_quic_child_can_write(struct lws *nwsi)
 {
 	lws_start_foreach_dll(struct lws_dll2 *, d,
-			      lws_dll2_get_head(&nwsi->mux.child_list_owner)) {
-		struct lws *w = lws_container_of(d, struct lws, mux.sibling_list);
+			      lws_dll2_get_head(&nwsi->mux.pollout_owner)) {
+		struct lws *w = lws_container_of(d, struct lws, mux.pollout_list);
 
-		if (w->mux.requested_POLLOUT &&
-		    (lwsi_flushing_to_close(w) ||
-		     !lws_rops_fidx(w->role_ops, LWS_ROPS_tx_credit) ||
-		     lws_wsi_tx_credit(w, LWSTXCR_US_TO_PEER, 0) > 0))
+		if (lwsi_flushing_to_close(w) ||
+		    !lws_rops_fidx(w->role_ops, LWS_ROPS_tx_credit) ||
+		    lws_wsi_tx_credit(w, LWSTXCR_US_TO_PEER, 0) > 0)
 			return 1;
 	} lws_end_foreach_dll(d);
 
@@ -6282,18 +6270,17 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 			goto end_children;
 
 		/*
-		 * Fair-share POLLOUT service, forward walk.  We visit each child
-		 * once per pass; the lws_start_foreach_dll_safe iterator caches
-		 * next before the body, so moving the current node to the tail
-		 * (fair-share rotation) or removing it (close) is safe.  The
-		 * rotation alone does not make the walk terminate: a serviced
-		 * child goes behind the next one's cached next, so two children
+		 * Fair-share POLLOUT service of the children that asked for it,
+		 * and only those: the others may be thousands.  One comes off
+		 * the list for its turn, and goes to the end of it if it asks
+		 * again.  That alone does not make the pass end: two children
 		 * that re-arm on every visit (a file stream whose last frame is
 		 * still in flight, and another whose HEADERS wait in pending_tx)
 		 * alternate forever inside this one pass, and the connection's
 		 * PTO never fires.  The bound is the count at pass start: every
-		 * child then present is seen once, and nodes a callback adds or
-		 * re-arms are picked up on a future pass.
+		 * child then waiting is seen once, and nodes a callback adds or
+		 * re-arms are picked up on a future pass.  A callback may close
+		 * any of the others: nothing is held across it.
 		 *
 		 * The connection-level credit guard is post-tested (first
 		 * iteration skips it) so we always service at least one child
@@ -6301,23 +6288,18 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 		 * lws_wsi_txc_check_skint) still breaks/re-arms correctly.
 		 */
 		int first_iteration = 1,
-		    remaining = (int)wsi->mux.child_list_owner.count;
-		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-				lws_dll2_get_head(&wsi->mux.child_list_owner)) {
-			struct lws *w = lws_container_of(d, struct lws,
-							 mux.sibling_list);
-
-			if (remaining-- <= 0)
-				break;
+		    remaining = (int)wsi->mux.pollout_owner.count;
+		while (remaining-- > 0 &&
+		       !lws_dll2_is_empty(&wsi->mux.pollout_owner)) {
+			struct lws *w = lws_container_of(
+				lws_dll2_get_head(&wsi->mux.pollout_owner),
+				struct lws, mux.pollout_list);
 
 			if (!first_iteration &&
 			    (wsi->txc.tx_cr <= 0 ||
 			     (nwsi && nwsi->txc.tx_cr <= 0)))
 				break;
 			first_iteration = 0;
-
-			if (!w->mux.requested_POLLOUT)
-				continue;	/* not interested; leave in place */
 
 			int is_peer_initiated = (w->mux.my_sid & 1) != (qn->is_server ? 1 : 0);
 			int is_unidiri = (w->mux.my_sid & 2);
@@ -6377,13 +6359,13 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 			 * peer's MAX_DATA, or its ACK.  This one stays where it
 			 * is, to be the first to have its turn then.
 			 */
-			if (usable_credit <= 0 && !lwsi_flushing_to_close(w)) {
-				lws_wsi_mux_pollout_request(w);
+			if (usable_credit <= 0 && !lwsi_flushing_to_close(w))
 				break;
-			}
 
-			/* fair-share: move this child to the tail before servicing.
-			 * The cached d1 (next) stays valid across the relocate. */
+			/*
+			 * fair-share: the last child from now, for what asks
+			 * for a turn for all of them in the order they are in
+			 */
 			lws_wsi_mux_move_child_to_tail(w);
 
 #if defined(LWS_ROLE_WS)
@@ -6419,7 +6401,7 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 						lws_close_free_wsi(w, LWS_CLOSE_STATUS_NOSTATUS, "quic child write close");
 				}
 			}
-		} lws_end_foreach_dll_safe(d, d1);
+		}
 
 end_children:
 		;
@@ -6445,28 +6427,7 @@ end_children:
 			}
 		}
 
-		{
-			/*
-			 * Same reentrancy-safe situation as the post-RX loop
-			 * above; the dll2 _safe iterator keeps the cached next
-			 * valid across the close (which detaches via
-			 * lws_dll2_remove).
-			 */
-			lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-					lws_dll2_get_head(&wsi->mux.child_list_owner)) {
-				struct lws *w = lws_container_of(d,
-						struct lws, mux.sibling_list);
-
-				if (w->quic.qs && w->quic.qs->close_after_rx) {
-					w->quic.qs->close_after_rx = 0;
-					if (w->quic.qs->abandon)
-						lwsi_set_skt_unusable(w, 1);
-					lws_close_free_wsi(w,
-						LWS_CLOSE_STATUS_NOSTATUS,
-						"quic post tx stream close");
-				}
-			} lws_end_foreach_dll_safe(d, d1);
-		}
+		lws_quic_close_streams(wsi, "quic post tx stream close");
 
 		/*
 		 * The poll flag is IO's: the answer says whether to keep it.
@@ -6607,9 +6568,8 @@ rops_write_role_protocol_quic(struct lws *wsi, unsigned char *buf, size_t len,
 			f->type |= 0x01; /* FIN */
 			if (wsi->quic.qs) {
 				wsi->quic.qs->sent_fin = 1;
-				if (wsi->quic.qs->is_unidirectional || wsi->quic.qs->fin_received) {
-					wsi->quic.qs->close_after_rx = 1;
-				}
+				if (wsi->quic.qs->is_unidirectional || wsi->quic.qs->fin_received)
+					lws_quic_stream_close_later(wsi, 0);
 			}
 		}
 
@@ -7001,6 +6961,8 @@ lws_quic_stream_cleanup(struct lws *wsi)
 	if (!wsi->quic.qs)
 		return;
 
+	lws_dll2_remove(&wsi->quic.close_list);
+
 	/* 1. Stop charging the held rx chunks against the connection... */
 	if (qn) {
 		if (qn->rx_stream_buffered >= wsi->quic.qs->rx_held.charged)
@@ -7016,10 +6978,10 @@ lws_quic_stream_cleanup(struct lws *wsi)
 	 * stream took from it that the application never consumed (the
 	 * credit-back in rops_tx_credit_quic() only happens on delivery):
 	 * data still buffered here, data dropped because the app refused it
-	 * (close_after_rx), and, for a stream we abandon with STOP_SENDING,
-	 * whatever the peer may still legitimately send or claim as the
-	 * final size in its RESET_STREAM, which is bounded by the stream's
-	 * advertised limit.  Without this each abandoned stream permanently
+	 * (lws_quic_stream_close_later()), and, for a stream we abandon with
+	 * STOP_SENDING, whatever the peer may still legitimately send or claim
+	 * as the final size in its RESET_STREAM, which is bounded by the
+	 * stream's advertised limit.  Without this each abandoned stream permanently
 	 * eats its unread bytes out of the 1MB connection window, and after
 	 * a few of them the peer is flow-control blocked on every later
 	 * stream of the connection, which then look like silent hangs.
@@ -7686,6 +7648,8 @@ lws_quic_netconn_destroy(struct lws_quic_netconn **pqn)
 		lws_free_set_NULL(qn->cc_state);
 
 	lws_mux_sids_destroy(&qn->sids);
+	while (qn->close_owner.head)
+		lws_dll2_remove(qn->close_owner.head);
 	lws_quic_idtr_destroy(&qn->peer_opened[0]);
 	lws_quic_idtr_destroy(&qn->peer_opened[1]);
 

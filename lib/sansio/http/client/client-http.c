@@ -1893,8 +1893,7 @@ lws_client_interpret_server_handshake(struct lws *wsi)
 
 			lwsl_debug("%s: %s: transitioning to WebTransport client\n",
 				   __func__, lws_wsi_tag(wsi));
-			lws_wsi_event(wsi, LWS_WSIEV_WT_SESSION);
-			wsi->wt.is_session = 1;
+			lws_h3_wt_session_start(wsi);
 		} else
 #endif
 		{

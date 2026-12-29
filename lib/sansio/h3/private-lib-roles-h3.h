@@ -88,6 +88,12 @@ lws_h3_rx_stream_data(struct lws *wsi, const uint8_t *buf, size_t len);
 int
 lws_h3_peer_bidi_allowed(struct lws *nwsi);
 
+#if defined(LWS_ROLE_WT)
+/* wsi's CONNECT was accepted: it is a WebTransport session from now on */
+void
+lws_h3_wt_session_start(struct lws *wsi);
+#endif
+
 /*
  * The peer's FIN has been delivered on a server request stream, after all of
  * the stream's bytes went through lws_h3_rx_stream_data(): a request body
@@ -233,6 +239,13 @@ struct lws_h3_netconn {
 #endif
 
 	uint8_t peer_supports_ws:1;
+#if defined(LWS_ROLE_WT)
+	/*
+	 * there is, or was, a WebTransport session: until then, there is no
+	 * need to look for one among all the streams as each gets its data
+	 */
+	uint8_t had_wt_session:1;
+#endif
 	uint8_t peer_supports_webtransport:1;
 	uint8_t peer_supports_h3_datagram:1;
 	uint8_t peer_settings_done:1; /* the peer's whole SETTINGS is in */

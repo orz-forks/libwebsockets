@@ -76,7 +76,7 @@ _lws_dll2_safe_advance(struct lws_dll2_owner *ow, uint32_t *gen,
 	 */
 	lwsl_err("%s: dll2 _safe iterator: cached %s %p removed from list "
 		 "%p during loop body (gen %u, count %u): fix the loop body "
-		 "to re-seed (see the ops-quic close_after_rx loops)\n",
+		 "to re-seed (see lws_quic_close_streams())\n",
 		 __func__, dir, cand, ow, (unsigned int)*gen,
 		 (unsigned int)ow->count);
 

@@ -1959,10 +1959,21 @@ lws_h3_rx_fin_server(struct lws *wsi)
 #endif
 
 #if defined(LWS_ROLE_WT)
+void
+lws_h3_wt_session_start(struct lws *wsi)
+{
+	struct lws *nwsi = lws_get_quic_network_wsi(wsi);
+
+	lws_wsi_event(wsi, LWS_WSIEV_WT_SESSION);
+	wsi->wt.is_session = 1;
+	if (nwsi && nwsi->h3.h3n)
+		nwsi->h3.h3n->had_wt_session = 1;
+}
+
 static int
 lws_h3_has_wt_session(struct lws *nwsi)
 {
-	if (!nwsi)
+	if (!nwsi || !nwsi->h3.h3n || !nwsi->h3.h3n->had_wt_session)
 		return 0;
 
 	lws_start_foreach_dll(struct lws_dll2 *, d,
@@ -4315,8 +4326,7 @@ rops_check_upgrades_h3(struct lws *wsi)
 		if (lws_write(wsi, response_buf + LWS_PRE, lws_ptr_diff_size_t(rp, response_buf + LWS_PRE), LWS_WRITE_HTTP_HEADERS) < 0)
 			return LWS_UPG_RET_BAIL;
 
-		lws_wsi_event(wsi, LWS_WSIEV_WT_SESSION);
-		wsi->wt.is_session = 1;
+		lws_h3_wt_session_start(wsi);
 
 		if (lws_ensure_user_space(wsi))
 			return LWS_UPG_RET_BAIL;

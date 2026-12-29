@@ -1178,6 +1178,50 @@ lws_h3_hdr_room(struct lws *wsi, size_t need)
 			(size_t)wsi->a.context->max_http_header_data;
 }
 
+#if defined(LWS_WITH_SERVER)
+/* how many partial header blocks a connection may have in a busy ah pool */
+#define LWS_H3_BUSY_PARTIAL_HDRS	8
+
+/*
+ * A request whose header block did not come whole keeps its ah until the peer
+ * sends the rest, and a few connections with many of those would hold the pool.
+ * But an honest client that takes turns between its streams has as many for a
+ * while, if their headers need several packets, so only mind once half of the
+ * pool is in use.
+ *
+ * A FIN does not excuse a stream here: it may have come ahead of the rest.
+ */
+static int
+lws_h3_partial_hdrs_refused(struct lws *wsi)
+{
+	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
+	unsigned int held = 0;
+
+	if (!lwsi_role_server(wsi) || !lwsi_hdrs_pending(wsi) ||
+	    wsi->stream.ah || !wsi->mux.parent_wsi ||
+	    (unsigned int)pt->http.ah_count_in_use <
+				wsi->a.context->max_http_header_pool / 2)
+		return 0;
+
+	lws_start_foreach_dll(struct lws_dll2 *, d, lws_dll2_get_head(
+				&wsi->mux.parent_wsi->mux.child_list_owner)) {
+		struct lws *w = lws_container_of(d, struct lws,
+						 mux.sibling_list);
+
+		if (w->stream.ah && lwsi_hdrs_pending(w))
+			held++;
+	} lws_end_foreach_dll(d);
+
+	if (held < LWS_H3_BUSY_PARTIAL_HDRS)
+		return 0;
+
+	lwsl_wsi_notice(wsi, "%u of its connection's streams hold ahs with "
+			"partial headers already", held);
+
+	return 1;
+}
+#endif
+
 static int
 lws_h3_qpack_header_cb(void *user, int name_idx, const char *name, size_t name_len, const char *value, size_t value_len)
 {
@@ -2738,6 +2782,16 @@ lws_h3_rx_stream_data(struct lws *wsi, const uint8_t *buf, size_t len)
 			if (!wsi->quic.qs || !wsi->quic.qs->is_unidirectional) {
 				if (wsi->h3.rx_frame_type == 0x01) { /* HEADERS */
 					struct lws_qpack_context *ctx = wsi->h3.h3n ? &wsi->h3.h3n->qpack_dec_ctx : NULL;
+#if defined(LWS_WITH_SERVER)
+					if (chunk < wsi->h3.rx_frame_len -
+						    wsi->h3.rx_frame_payload_read &&
+					    lws_h3_partial_hdrs_refused(wsi)) {
+						if (wsi->quic.qs)
+							wsi->quic.qs->close_app_err =
+								LWS_H3_REQUEST_REJECTED;
+						return 1;
+					}
+#endif
 					if (!wsi->h3.qpack_dec_state) {
 						wsi->h3.qpack_dec_state = lws_zalloc(sizeof(*wsi->h3.qpack_dec_state), "qpack dec state");
 						if (!wsi->h3.qpack_dec_state)

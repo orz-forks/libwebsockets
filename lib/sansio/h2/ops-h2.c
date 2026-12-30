@@ -831,9 +831,45 @@ rops_destroy_role_h2(struct lws *wsi)
 	return 0;
 }
 
+#if defined(LWS_WITH_CLIENT)
+/*
+ * The client connection was up, and closes, eg, as the server or the network cut
+ * it, with requests on it that have not gone.  Those that wait for a stream look
+ * for another connection to share.  Those that are streams already hear that the
+ * server did not process them, so that the user code can send them again.
+ *
+ * Not so if it never came up: with a server that can't be reached, they would
+ * wait for one timeout after another.
+ */
+static void
+lws_h2_client_conn_lost(struct lws *nwsi)
+{
+	lws_client_conn_over(nwsi);
+
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			lws_dll2_get_head(&nwsi->mux.child_list_owner)) {
+		struct lws *w = lws_container_of(d, struct lws,
+						 mux.sibling_list);
+
+		/* it gets its sid as its HEADERS go */
+		if (!w->mux.my_sid)
+			w->h2.peer_rst_status = H2_ERR_REFUSED_STREAM;
+	} lws_end_foreach_dll(d);
+}
+#endif
+
 static int
 rops_close_kill_connection_h2(struct lws *wsi, enum lws_close_status reason)
 {
+
+#if defined(LWS_WITH_CLIENT)
+	/* not while we are going away ourselves: they would connect */
+	if (lws_wsi_is_mux_nwsi(wsi) && lws_wsi_client_nwsi_migrated(wsi) &&
+	    reason != LWS_CLOSE_STATUS_NOSTATUS_CONTEXT_DESTROY &&
+	    !wsi->a.context->being_destroyed &&
+	    !(wsi->a.vhost && wsi->a.vhost->being_destroyed))
+		lws_h2_client_conn_lost(wsi);
+#endif
 
 #if defined(LWS_WITH_HTTP_PROXY)
 	if (wsi->http.proxy_clientside) {

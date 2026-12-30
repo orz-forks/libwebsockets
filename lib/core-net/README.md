@@ -107,6 +107,12 @@ but once it is made all the queued connections join the network connection as
 child mux streams immediately, "broadside", binding the stream to the existing
 network connection.
 
+If an h2 connection closes that was up, eg, the server or the network cut it, those
+still queued on it look for another to share, in the order they came.  Those that
+are streams already, but of which nothing was sent, are closed with it:
+`lws_h2_get_peer_rst_status()` says `H2_ERR_REFUSED_STREAM`, so the user code can
+send them again whatever they ask for.
+
 An h3 connection is queued on in the same way while quic's handshake is under way,
 if the request that opens it set `LCCSCF_PIPELINE` too.  If quic does not come up,
 that request starts over on tcp.  Whenever an h3 connection ends, also before it was

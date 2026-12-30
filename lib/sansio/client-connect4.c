@@ -427,12 +427,11 @@ fail:
  * origin, and may not even know there is a proxy: say it's that, and which.
  */
 void
-lws_client_tunnel_timed_out(struct lws *wsi)
+lws_client_tunnel_timed_out(struct lws *wsi, int killed)
 {
 	const char *ads = NULL;
 	unsigned int port = 0;
 	char cce[192];
-	int n;
 
 	/*
 	 * The reason of the timeout is not enough: lws closes all sorts of wsi
@@ -461,8 +460,8 @@ lws_client_tunnel_timed_out(struct lws *wsi)
 		return;
 	}
 
-	n = lws_snprintf(cce, sizeof(cce), "Timed out waiting for proxy %s:%u",
-			 ads, port);
-	lws_inform_client_conn_fail(wsi, cce, (size_t)n);
+	lws_snprintf(cce, sizeof(cce), "Timed out waiting for proxy %s:%u",
+		     ads, port);
+	lws_client_connect_timed_out(wsi, cce, killed);
 }
 #endif

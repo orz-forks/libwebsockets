@@ -1158,6 +1158,7 @@ lws_vhost_active_conns(struct lws *wsi, struct lws **nwsi, const char *adsin)
 			 */
 			lws_dll2_add_tail(&wsi->dll2_cli_txn_queue,
 					  &w->dll2_cli_txn_queue_owner);
+			wsi->cli_conn_us = lws_wsi_now(wsi);
 			wsi->cli_queue_seen = 0;
 
 			/*

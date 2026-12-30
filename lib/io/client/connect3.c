@@ -729,8 +729,9 @@ lws_client_connect_3_connect(struct lws *wsi, const char *ads,
 			 * most of a minute to hear the resolver is dead
 			 */
 			lwsl_wsi_notice(wsi, "dns lookup timed out");
-			cce = "dns lookup failed (timed out)";
-			goto oom4;
+			lws_client_connect_timed_out(wsi,
+					"dns lookup failed (timed out)", 0);
+			goto failed1;
 		}
 #endif
 

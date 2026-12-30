@@ -1415,6 +1415,8 @@ struct lws {
 	struct lws_dll2			dll_cli_active_conns;
 	struct lws_dll2			dll2_cli_txn_queue;
 	struct lws_dll2_owner		dll2_cli_txn_queue_owner;
+	lws_usec_t			cli_conn_us; /* when it began to connect,
+						      * or to wait on that queue */
 
 	/**< caliper is reused for tcp, tls and txn conn phases */
 
@@ -2653,6 +2655,8 @@ lws_metrics_dump(struct lws_context *ctx);
 
 void
 lws_inform_client_conn_fail(struct lws *wsi, void *arg, size_t len);
+void
+lws_client_connect_timed_out(struct lws *wsi, const char *cce, int killed);
 
 #if defined(LWS_WITH_SYS_ASYNC_DNS)
 #endif

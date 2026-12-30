@@ -542,6 +542,56 @@ lws_inform_client_conn_fail(struct lws *wsi, void *arg, size_t len)
 }
 #endif
 
+#if defined(LWS_WITH_CLIENT)
+/*
+ * The connect timed out: the user hears why, and those queued on it since it
+ * began end with it, for the same reason.  They had the same time: if they were
+ * only closed, an app that tries them again would have them wait as long once
+ * more.  Those that came later have not had it yet, and share another connection.
+ *
+ * If it was killed while it connected, that says nothing about the server.
+ *
+ * The caller closes the wsi.
+ */
+void
+lws_client_connect_timed_out(struct lws *wsi, const char *cce, int killed)
+{
+	lws_usec_t now = lws_wsi_now(wsi), had = now - wsi->cli_conn_us;
+	struct lws_dll2 *d;
+
+	if (killed) {
+		lws_inform_client_conn_fail(wsi, (void *)cce, strlen(cce));
+		return;
+	}
+
+	/* a quic one may go on over tcp instead: then none is queued any more */
+	lws_inform_client_conn_fail(wsi, (void *)cce, strlen(cce));
+
+	/*
+	 * They are in the order they came, the last may be from a callback
+	 * here.  Many made at once take a moment to be made.  A callback may
+	 * also close others of them: only trust the head.
+	 */
+	while ((d = lws_dll2_get_head(&wsi->dll2_cli_txn_queue_owner))) {
+		struct lws *w = lws_container_of(d, struct lws,
+						 dll2_cli_txn_queue);
+
+		if (now - w->cli_conn_us < had - (had / 10))
+			break;
+
+		lws_dll2_remove(d);
+		lws_inform_client_conn_fail(w, (void *)cce, strlen(cce));
+		lws_close_free_wsi(w, LWS_CLOSE_STATUS_NOSTATUS,
+				   "trans q leader timed out");
+	}
+
+#if defined(LWS_ROLE_H1) || defined(LWS_ROLE_H2) || defined(LWS_ROLE_H3)
+	if (d)
+		lws_client_conn_over(wsi);
+#endif
+}
+#endif
+
 #if defined(LWS_WITH_ASYNC_QUEUE)
 /*
  * The job the wsi has out on the worker pool, if any, is finished with: one

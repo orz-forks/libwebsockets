@@ -6,7 +6,8 @@
  *
  * How long an http proxy has to answer our CONNECT: .timeout_secs by default,
  * or .http_proxy_timeout_secs, which may be longer.  A proxy that takes no more
- * than that is waited for.
+ * than that is waited for.  Requests that are queued on the one that connects are
+ * given up with it, for the same reason.
  *
  * The "proxy" is a raw tcp fixture that goes by the host it is asked for:
  *
@@ -37,17 +38,20 @@ struct leg {
 	unsigned int	proxy_timeout_secs;
 	unsigned int	ends_secs;
 	uint8_t		answered;
+	uint8_t		queued;	/* requests on top of the first one */
 };
 
 static const struct leg legs[] = {
 	{ "by default a silent proxy has .timeout_secs",
-	  "silent", 0, TIMEOUT_SECS, 0 },
+	  "silent", 0, TIMEOUT_SECS, 0, 0 },
 	{ "a silent proxy has .http_proxy_timeout_secs",
-	  "silent", PROXY_TIMEOUT_SECS, PROXY_TIMEOUT_SECS, 0 },
+	  "silent", PROXY_TIMEOUT_SECS, PROXY_TIMEOUT_SECS, 0, 0 },
+	{ "those queued on a silent proxy have no more than that",
+	  "silent", PROXY_TIMEOUT_SECS, PROXY_TIMEOUT_SECS, 0, 3 },
 	{ "a late proxy is waited for",
-	  "late", PROXY_TIMEOUT_SECS, LATE_SECS, 1 },
+	  "late", PROXY_TIMEOUT_SECS, LATE_SECS, 1, 0 },
 	{ "a proxy is asked for an IPv6 address in brackets",
-	  "::1", PROXY_TIMEOUT_SECS, 0, 1 },
+	  "::1", PROXY_TIMEOUT_SECS, 0, 1, 0 },
 };
 
 struct fx_pss {
@@ -111,9 +115,9 @@ leg_end(const struct leg *l, int answered, const char *why)
 	int ms = (int)((lws_now_usecs() - us_start) / LWS_US_PER_MS),
 	    due = (int)l->ends_secs * 1000, idx = (int)(l - legs), fail;
 
-	if (leg_ended[idx])
+	if (leg_ended[idx] > l->queued)
 		return;
-	leg_ended[idx] = 1;
+	leg_ended[idx]++;
 
 	fail = answered != l->answered || ms < due || ms > due + SLACK_MS ||
 	       (!answered && strncmp(why, "Timed out waiting for proxy ", 28));
@@ -125,7 +129,8 @@ leg_end(const struct leg *l, int answered, const char *why)
 		failures++;
 	}
 
-	if (++ended == (int)LWS_ARRAY_SIZE(legs)) {
+	if (leg_ended[idx] > l->queued &&
+	    ++ended == (int)LWS_ARRAY_SIZE(legs)) {
 		result = !!failures;
 		lws_default_loop_exit(context);
 	}
@@ -170,6 +175,7 @@ start_leg(const struct leg *l)
 {
 	struct lws_context_creation_info info;
 	struct lws_client_connect_info i;
+	int n;
 
 	memset(&info, 0, sizeof(info));
 	info.port = CONTEXT_PORT_NO_LISTEN;
@@ -194,8 +200,14 @@ start_leg(const struct leg *l)
 	i.method = "GET";
 	i.protocol = protocols_cli[0].name;
 	i.opaque_user_data = (void *)l;
+	if (l->queued)
+		i.ssl_connection = LCCSCF_PIPELINE;
 
-	return !lws_client_connect_via_info(&i);
+	for (n = 0; n <= l->queued; n++)
+		if (!lws_client_connect_via_info(&i))
+			return 1;
+
+	return 0;
 }
 
 static void

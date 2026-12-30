@@ -85,6 +85,9 @@ lws_sul_wsitimeout_cb(lws_sorted_usec_list_t *sul)
 	struct lws *wsi = lws_container_of(sul, struct lws, sul_timeout);
 	struct lws_context *cx = wsi->a.context;
 	struct lws_context_per_thread *pt = &cx->pt[(int)wsi->tsi];
+#if defined(LWS_WITH_CLIENT)
+	int killed;
+#endif
 
 #if defined(LWS_ROLE_H2) || defined(LWS_ROLE_MQTT) || defined(LWS_ROLE_QUIC)
 	/*
@@ -106,6 +109,9 @@ lws_sul_wsitimeout_cb(lws_sorted_usec_list_t *sul)
 #endif
 
 	/* the close is happening now, its own timeouts can be set again */
+#if defined(LWS_WITH_CLIENT)
+	killed = wsi->close_decided;
+#endif
 	wsi->close_decided = 0;
 
 #if defined(LWS_ROLE_QUIC)
@@ -201,7 +207,7 @@ lws_sul_wsitimeout_cb(lws_sorted_usec_list_t *sul)
 	if (wsi->pending_timeout == PENDING_TIMEOUT_USER_OK)
 		lws_client_given_up(wsi);
 #endif
-	lws_client_tunnel_timed_out(wsi);
+	lws_client_tunnel_timed_out(wsi, killed);
 	/*
 	 * lwsi_transport() sees the phase under a close in progress, where
 	 * the lwsi_state() read this replaced did not: a connection already
@@ -209,12 +215,20 @@ lws_sul_wsitimeout_cb(lws_sorted_usec_list_t *sul)
 	 */
 	if (lwsi_transport(wsi) == LTS_WAITING_CONNECT &&
 	    lwsi_close(wsi) == LCS_NONE)
-		lws_inform_client_conn_fail(wsi,
-			(void *)"Timed out connecting", 20);
+		lws_client_connect_timed_out(wsi, "Timed out connecting",
+					     killed);
 	if (lwsi_transport(wsi) == LTS_WAITING_SSL &&
 	    lwsi_close(wsi) == LCS_NONE)
-		lws_inform_client_conn_fail(wsi,
-			(void *)"Timed out waiting SSL", 21);
+		lws_client_connect_timed_out(wsi, "Timed out waiting SSL",
+					     killed);
+#if defined(LWS_ROLE_H2)
+	/* until the server's SETTINGS came, no request is a stream on it yet */
+	if (!killed && lwsi_role_h2(wsi) && lwsi_role_client(wsi) &&
+	    lws_wsi_is_mux_nwsi(wsi) && !lws_wsi_client_nwsi_migrated(wsi) &&
+	    lwsi_close(wsi) == LCS_NONE)
+		lws_client_connect_timed_out(wsi,
+				"Timed out waiting for h2 SETTINGS", 0);
+#endif
 	if (lwsi_state(wsi) == LRS_WAITING_SERVER_REPLY)
 		lws_inform_client_conn_fail(wsi,
 			(void *)"Timed out waiting server reply", 30);

@@ -62,9 +62,14 @@ until the queue is all handled.
 
 If the app closes the leader, with `lws_set_timeout(wsi, PENDING_TIMEOUT_USER_OK, ...)`
 or by returning nonzero from `LWS_CALLBACK_TIMER`, what is queued on it looks for
-another connection to share, or the first of them makes one.  If the connection fails,
-they are closed with it: were they to try one after the other, each could have to wait
-until the connect times out.
+another connection to share, or the first of them makes one.
+
+If the leader's connect times out, be it for the dns, the server, its tls handshake or a
+proxy, those queued on it since it began are given up with it: each hears
+`LWS_CALLBACK_CLIENT_CONNECTION_ERROR` with the same reason.  They had the same time, and
+would only wait as long once more.  Those that came later, after a tenth of that time or
+more, share another connection.  If the connection fails in another way, all of them are
+closed with it, and the user code decides if it tries them again.
 
 ### several h1 connections side by side
 

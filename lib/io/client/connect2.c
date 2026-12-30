@@ -430,6 +430,7 @@ solo:
 		lws_context_lock(wsi->a.context, __func__);
 		lws_vhost_lock(wsi->a.vhost);
 		lwsl_wsi_info(wsi, "adding as active conn");
+		wsi->cli_conn_us = lws_wsi_now(wsi);
 		/* caution... we will have to unpick this on oom4 path */
 		lws_dll2_add_head(&wsi->dll_cli_active_conns,
 				 &wsi->a.vhost->dll_cli_active_conns_owner);

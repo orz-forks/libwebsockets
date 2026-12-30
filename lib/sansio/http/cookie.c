@@ -880,6 +880,11 @@ exit:
 	return ret;
 }
 
+/*
+ * Compose the cookies for the request in buf, as far as they fit.  Returns the
+ * size all of them need, which is more than there is room for if they did not
+ * fit, 0 if there are none, or -1.
+ */
 static int
 lws_cookie_attach_cookies(struct lws *wsi, char *buf, char *end)
 {
@@ -889,7 +894,7 @@ lws_cookie_attach_cookies(struct lws *wsi, char *buf, char *end)
 	struct client_info_stash *stash;
 	lws_cache_results_t cr;
 	struct lws_cookie c;
-	int hostdomain = 1, ip_host, secure, overflow = 0;
+	int hostdomain = 1, ip_host, secure;
 	char *p, *p1, *cache_name;
 	uint8_t *results;
 
@@ -1100,19 +1105,14 @@ lws_cookie_attach_cookies(struct lws *wsi, char *buf, char *end)
 						      c.l[CE_VALUE];
 
 					/*
-					 * The write pass must bound itself
-					 * against its own destination: it
-					 * cannot just trust the size the
-					 * measuring pass returned earlier,
-					 * since the two passes are separated
-					 * by the header reservation and each
-					 * one re-walks the cookie cache.
+					 * Each pass walks the cookie cache
+					 * again and may find more than the one
+					 * that measured: from here on, only
+					 * measure
 					 */
 					if (need > lws_ptr_diff_size_t(end, p)) {
-						lwsl_err("%s: cookie buf\n",
-							 __func__);
-						overflow = 1;
-						break;
+						p = NULL;
+						goto measured;
 					}
 
 					if (ret) {
@@ -1130,6 +1130,7 @@ lws_cookie_attach_cookies(struct lws *wsi, char *buf, char *end)
 					p += c.l[CE_VALUE];
 				}
 
+measured:
 				if (ret)
 					ret += 2;
 				ret += c.l[CE_NAME] + 1 + c.l[CE_VALUE];
@@ -1142,9 +1143,6 @@ lws_cookie_attach_cookies(struct lws *wsi, char *buf, char *end)
 		lws_cache_unlock(l1); /* ----------------------------- } l1 */
 
 		lws_free(cache_name);
-
-		if (overflow)
-			return -1;
 
 		/*
 		 * IP-literal hosts match on the exact host only, and a single
@@ -1336,37 +1334,36 @@ parse_av:
 int
 lws_cookie_send_cookies(struct lws *wsi, char **pp, char *end)
 {
-	int size, n;
-	char *buf;
+	char *buf = NULL, *nbuf;
+	int size = 0, n;
 
 	if (!wsi || !pp || !(*pp) || !end)
 		return -1;
 
-	size = lws_cookie_attach_cookies(wsi, NULL, NULL);
+	/*
+	 * Each pass walks the jar again, and may find other cookies than the
+	 * one before.  Fewer, eg, when one with a short Max-Age expired since:
+	 * what the last pass wrote is what we send.  Or more, when another
+	 * process had the jar locked as an earlier pass came to a cookie, which
+	 * it then left out: so go again with the room this one asked for.  The
+	 * room only grows, and never past what is left for the headers.
+	 */
+	while ((n = lws_cookie_attach_cookies(wsi, buf,
+					buf ? buf + size : NULL)) > size) {
+		if (n > lws_ptr_diff(end, *pp)) {
+			lwsl_err("%s: no room for the cookies\n", __func__);
+			goto bail;
+		}
 
-	if (!size)
-		return 0;
-	if (size < 0) {
-		lwsl_err("%s:failed to get cookie string size\n", __func__);
-		return -1;
+		nbuf = lws_realloc(buf, (size_t)n, __func__);
+		if (!nbuf)
+			goto bail;
+		buf = nbuf;
+		size = n;
 	}
 
-	lwsl_notice("%s: size %d\n", __func__, size);
-
-	/*
-	 * Each pass walks the jar again, and a cookie can expire between them:
-	 * the jar file keeps expiries in whole seconds, so one with a short
-	 * Max-Age may be found by the measuring pass but not this one.  So the
-	 * second pass writes into a buffer of the measured size, bounding
-	 * itself against it, and what it wrote is what we send.
-	 */
-	buf = lws_malloc((size_t)size, __func__);
-	if (!buf)
-		return -1;
-
-	n = lws_cookie_attach_cookies(wsi, buf, buf + size);
 	if (n < 0) {
-		lwsl_err("%s:failed to attach cookies\n", __func__);
+		lwsl_err("%s: failed to get cookies\n", __func__);
 		goto bail;
 	}
 

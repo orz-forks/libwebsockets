@@ -151,6 +151,7 @@ struct _lws_websocket_related {
 	uint8_t mask[4];
 
 	lws_usec_t us_tx_room; /* when the socket last took more */
+	lws_usec_t us_rx; /* when something last came from the peer */
 	size_t rx_packet_length;
 	uint32_t rx_ubuf_head;
 	uint32_t rx_ubuf_alloc;

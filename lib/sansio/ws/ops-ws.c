@@ -139,6 +139,27 @@ lws_ws_hold_close_answer(struct lws *wsi, int hold)
 }
 
 /*
+ * The validity ping is due, so the hangup is next: it comes no sooner than the
+ * hangup time after since, when we last saw the peer do something.
+ */
+static void
+lws_ws_hangup_counts_from(struct lws *wsi, lws_usec_t since)
+{
+	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
+	lws_usec_t due = since +
+			 (lws_usec_t)wsi->retry_policy->secs_since_valid_hangup *
+							LWS_US_PER_SEC;
+
+	if (due <= wsi->sul_validity.us)
+		return;
+
+	lws_pt_lock(pt, __func__);
+	__lws_sul_insert_us(pt, !!wsi->conn_validity_wakesuspend,
+			    &wsi->sul_validity, due - lws_wsi_now(wsi));
+	lws_pt_unlock(pt);
+}
+
+/*
  * Our validity ping waits behind all that was sent before it, and on a slow
  * link that takes longer than the hangup allows, though the peer is there and
  * takes what we send.  A full socket only gets room when the peer took
@@ -156,9 +177,6 @@ lws_ws_hold_close_answer(struct lws *wsi, int hold)
 static void
 lws_ws_ping_await_room(struct lws *wsi)
 {
-	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
-	lws_usec_t due;
-
 	if (!wsi->validity_hup || !wsi->ws || wsi->ws->ping_awaits_room ||
 	    wsi->mux_substream ||
 	    lws_dll2_is_detached(&wsi->sul_validity.list) ||
@@ -166,17 +184,7 @@ lws_ws_ping_await_room(struct lws *wsi)
 		return;
 
 	wsi->ws->ping_awaits_room = 1;
-
-	due = wsi->ws->us_tx_room +
-	      (lws_usec_t)wsi->retry_policy->secs_since_valid_hangup *
-							LWS_US_PER_SEC;
-	if (due <= wsi->sul_validity.us)
-		return;
-
-	lws_pt_lock(pt, __func__);
-	__lws_sul_insert_us(pt, !!wsi->conn_validity_wakesuspend,
-			    &wsi->sul_validity, due - lws_wsi_now(wsi));
-	lws_pt_unlock(pt);
+	lws_ws_hangup_counts_from(wsi, wsi->ws->us_tx_room);
 }
 
 void
@@ -1408,13 +1416,27 @@ rops_rx_ws(struct lws *wsi, const uint8_t *buf, size_t len, int from_transport,
 {
 	int n;
 
-	(void)from_transport;
 	*used = 0;
 
 	if (!len) {
 		lwsl_wsi_info(wsi, "zero length read");
 
 		return LWS_HPI_RET_PLEASE_CLOSE_ME;
+	}
+
+	if (from_transport) {
+		/*
+		 * Anything the peer sends shows it is there.  Its pong can only
+		 * come after the frame it is sending, and after all it sent
+		 * before, which on a slow link takes longer than the hangup
+		 * allows.
+		 *
+		 * The ping still goes when it is due: a peer may hang up on us
+		 * if it hears nothing, however much it sends itself.
+		 */
+		wsi->ws->us_rx = lws_wsi_now(wsi);
+		if (wsi->validity_hup)
+			lws_validity_confirmed(wsi);
 	}
 
 	{
@@ -2542,6 +2564,8 @@ rops_issue_keepalive_ws(struct lws *wsi, int isvalid)
 		lwsl_wsi_info(wsi, "confirming validity");
 		_lws_validity_confirmed_role(wsi);
 	} else {
+		lws_ws_hangup_counts_from(wsi, wsi->ws->us_rx);
+
 		/*
 		 * Once a close has begun, the CLOSE we send (ours, or our
 		 * answer to the peer's) is kept where the ping payload goes,

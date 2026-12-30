@@ -69,6 +69,11 @@ that, and lws hangs up only when `.secs_since_valid_hangup` has passed since it
 had room last.  This is for ws connections with a socket of their own, not for ws
 streams on an h2 or h3 connection.
 
+The PONG may wait as long behind what the peer sends.  So once the PING is due,
+anything that comes from the peer proves validity on these connections, and lws
+hangs up only when `.secs_since_valid_hangup` has passed since something came
+last.  The PING is sent all the same.
+
 ## Defaults
 
 The context defaults to having a 5m valid ping interval and 5m10s hangup interval,

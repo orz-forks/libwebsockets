@@ -24,6 +24,19 @@
  *  - "gone" never reads, and is sent little: the socket still has room for it
  *    when the hangup is due, which says nothing about the client.  The messages
  *    are big enough for lws to send them in two parts.
+ *
+ * Other clients send to the server, which reads:
+ *
+ *  - "upload" sends as much as its socket takes, and the server reads that
+ *    slowly.  The PONG waits behind it for longer than there is to answer, so
+ *    what the server receives has to do.
+ *
+ *  - "sparse" never answers the PING, and sends a little now and then: once
+ *    before the PING is due, then again after the hangup time is over since the
+ *    server started to count, but not since it received something last.
+ *
+ *  - "silent" never answers either, and at some point sends nothing any more: it
+ *    must be hung up on, though not before.
  */
 
 #include <libwebsockets.h>
@@ -44,34 +57,44 @@
 static const struct leg {
 	const char	*name;
 	size_t		msg;		/* bytes in each message */
-	size_t		reads;		/* the client stops after so many */
-	lws_usec_t	interval;	/* between the messages, 0: at once */
+	size_t		reads;		/* the reader stops after so many */
+	lws_usec_t	interval[2];	/* between the messages, 0: at once */
 	int		survives;
+	int		upload;		/* the client sends, the server reads */
+	int		mute;		/* the client answers no PING */
 } legs[] = {
-	{ "big",	512 * 1024,	SLOW_READS,	0, 1 },
-	{ "small",	1024,		SLOW_READS,	0, 1 },
-	{ "stopped",	512 * 1024,	STOP_AFTER,	0, 0 },
-	{ "gone",	20 * 1024,	0,		200 * LWS_US_PER_MS, 0 },
+	{ "big",	512 * 1024,	SLOW_READS,	{ 0, 0 }, 1, 0, 0 },
+	{ "small",	1024,		SLOW_READS,	{ 0, 0 }, 1, 0, 0 },
+	{ "stopped",	512 * 1024,	STOP_AFTER,	{ 0, 0 }, 0, 0, 0 },
+	{ "gone",	20 * 1024,	0,
+		{ 200 * LWS_US_PER_MS, 200 * LWS_US_PER_MS }, 0, 0, 0 },
+	{ "upload",	512 * 1024,	SLOW_READS,	{ 0, 0 }, 1, 1, 0 },
+	{ "sparse",	100,		6 * 100,
+		{ 1500 * LWS_US_PER_MS, 3200 * LWS_US_PER_MS }, 1, 1, 1 },
+	{ "silent",	100,		15 * 100,
+		{ 200 * LWS_US_PER_MS, 200 * LWS_US_PER_MS }, 0, 1, 1 },
 };
 
 static struct conn {
 	const struct leg	*leg;
 
-	/* the server's end */
+	/* the end that sends */
 	lws_sorted_usec_list_t	sul_send;
-	struct lws		*wsi_srv;
+	struct lws		*wsi_tx;
 	int			due;		/* a message is to go */
 	size_t			sent;
 	size_t			progress;
-	lws_usec_t		us_closed;
-	char			cause[64];
 
-	/* the client's end */
+	/* the end that reads */
 	lws_sorted_usec_list_t	sul_read;
-	struct lws		*wsi_cli;
+	struct lws		*wsi_rx;
 	size_t			got;
 	size_t			tick_got;
 	lws_usec_t		us_last;	/* when it took something last */
+
+	/* the server's end */
+	lws_usec_t		us_closed;
+	char			cause[64];
 
 	int			done;
 } conns[LWS_ARRAY_SIZE(legs)];
@@ -134,8 +157,42 @@ sul_send_cb(lws_sorted_usec_list_t *sul)
 	struct conn *c = lws_container_of(sul, struct conn, sul_send);
 
 	c->due = 1;
-	if (c->wsi_srv)
-		lws_callback_on_writable(c->wsi_srv);
+	if (c->wsi_tx)
+		lws_callback_on_writable(c->wsi_tx);
+}
+
+static void
+send_later(struct conn *c)
+{
+	lws_sul_schedule(context, 0, &c->sul_send, sul_send_cb,
+			 c->leg->interval[(c->sent / c->leg->msg) & 1]);
+}
+
+static int
+send_one(struct conn *c, struct lws *wsi)
+{
+	/*
+	 * lws also gives us a writeable when a partial send has gone, and the
+	 * end that reads gets one with its PING or PONG
+	 */
+	if (!c->due || wsi != c->wsi_tx)
+		return 0;
+
+	if (lws_write(wsi, &buf[LWS_PRE], c->leg->msg, LWS_WRITE_BINARY) <
+							(int)c->leg->msg)
+		return -1;
+	c->sent += c->leg->msg;
+
+	if (!c->leg->interval[0]) {
+		lws_callback_on_writable(wsi);
+		return 0;
+	}
+
+	c->due = 0;
+	if (!c->leg->upload || c->sent < c->leg->reads)
+		send_later(c);
+
+	return 0;
 }
 
 static void
@@ -143,12 +200,29 @@ sul_read_cb(lws_sorted_usec_list_t *sul)
 {
 	struct conn *c = lws_container_of(sul, struct conn, sul_read);
 
-	if (!c->wsi_cli || c->got >= c->leg->reads)
+	if (!c->wsi_rx || c->got >= c->leg->reads)
 		return;
 
 	c->tick_got = 0;
-	lws_rx_flow_control(c->wsi_cli, 1);
+	lws_rx_flow_control(c->wsi_rx, 1);
 	lws_sul_schedule(context, 0, &c->sul_read, sul_read_cb, TICK_US);
+}
+
+static void
+received(struct conn *c, struct lws *wsi, size_t len)
+{
+	c->got += len;
+	c->tick_got += len;
+	c->us_last = lws_now_usecs();
+
+	/* a server goes on reading, to find that nothing more comes */
+	if (c->tick_got >= TICK_BYTES ||
+	    (!c->leg->upload && c->got >= c->leg->reads))
+		lws_rx_flow_control(wsi, 0);
+
+	if (c->leg->survives && c->got >= c->leg->reads)
+		leg_done(c, !c->leg->upload && c->leg->msg > sizeof(buf) / 2 &&
+			    !c->progress ? "no progress reported" : NULL);
 }
 
 static void
@@ -157,12 +231,19 @@ server_closed(struct conn *c)
 	lws_usec_t quiet;
 
 	c->us_closed = lws_now_usecs();
-	c->wsi_srv = NULL;
-	lws_sul_cancel(&c->sul_send);
+	if (c->leg->upload) {
+		c->wsi_rx = NULL;
+		lws_sul_cancel(&c->sul_read);
+	} else {
+		c->wsi_tx = NULL;
+		lws_sul_cancel(&c->sul_send);
+	}
 
 	if (c->leg->survives) {
 		if (c->got < c->leg->reads)
-			leg_done(c, "hung up on though it was reading");
+			leg_done(c, c->leg->upload ?
+					"hung up on though it was sending" :
+					"hung up on though it was reading");
 		return;
 	}
 
@@ -172,7 +253,7 @@ server_closed(struct conn *c)
 	}
 
 	/*
-	 * Not before the hangup time is over since the client took something,
+	 * Not before the hangup time is over since the reader took something,
 	 * less what its socket still took by itself, and with room for a busy
 	 * machine, soon after
 	 */
@@ -202,28 +283,22 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 		break;
 
 	case LWS_CALLBACK_ESTABLISHED:
-		c->wsi_srv = wsi;
 		c->us_last = lws_now_usecs();
+		if (c->leg->upload) {
+			c->wsi_rx = wsi;
+			sul_read_cb(&c->sul_read);
+			break;
+		}
+		c->wsi_tx = wsi;
 		c->due = 1;
 		lws_callback_on_writable(wsi);
 		break;
 
 	case LWS_CALLBACK_SERVER_WRITEABLE:
-		/* lws also gives us one when a partial send has gone */
-		if (!c->due)
-			break;
+		return send_one(c, wsi);
 
-		if (lws_write(wsi, &buf[LWS_PRE], c->leg->msg,
-			      LWS_WRITE_BINARY) < (int)c->leg->msg)
-			return -1;
-		c->sent += c->leg->msg;
-
-		if (c->leg->interval) {
-			c->due = 0;
-			lws_sul_schedule(context, 0, &c->sul_send, sul_send_cb,
-					 c->leg->interval);
-		} else
-			lws_callback_on_writable(wsi);
+	case LWS_CALLBACK_RECEIVE:
+		received(c, wsi, len);
 		break;
 
 	case LWS_CALLBACK_WS_TX_PROGRESS:
@@ -252,31 +327,36 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 
 	switch (reason) {
 	case LWS_CALLBACK_CLIENT_ESTABLISHED:
-		c->wsi_cli = wsi;
+		if (c->leg->upload) {
+			c->wsi_tx = wsi;
+			if (c->leg->mute)
+				lws_rx_flow_control(wsi, 0);
+			send_later(c);
+			break;
+		}
+		c->wsi_rx = wsi;
 		lws_rx_flow_control(wsi, 0);
 		sul_read_cb(&c->sul_read);
 		break;
 
+	case LWS_CALLBACK_CLIENT_WRITEABLE:
+		return send_one(c, wsi);
+
 	case LWS_CALLBACK_CLIENT_RECEIVE:
-		c->got += len;
-		c->tick_got += len;
-		c->us_last = lws_now_usecs();
-
-		if (c->tick_got >= TICK_BYTES || c->got >= c->leg->reads)
-			lws_rx_flow_control(wsi, 0);
-
-		if (c->leg->survives && c->got >= c->leg->reads)
-			leg_done(c, c->leg->msg > sizeof(buf) / 2 &&
-				    !c->progress ? "no progress reported" :
-						   NULL);
+		received(c, wsi, len);
 		break;
 
 	case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
 		leg_done(c, in ? (const char *)in : "connection error");
 		/* fallthru */
 	case LWS_CALLBACK_CLIENT_CLOSED:
-		c->wsi_cli = NULL;
-		lws_sul_cancel(&c->sul_read);
+		if (c->leg->upload) {
+			c->wsi_tx = NULL;
+			lws_sul_cancel(&c->sul_send);
+		} else {
+			c->wsi_rx = NULL;
+			lws_sul_cancel(&c->sul_read);
+		}
 		break;
 
 	default:

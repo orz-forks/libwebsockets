@@ -166,7 +166,7 @@ lws_cache_write_through(struct lws_cache_ttl_lru *cache,
 			size_t size, lws_usec_t expiry, void **ppay)
 {
 	struct lws_cache_ttl_lru *levels[LWS_CACHE_MAX_LEVELS], *c = cache;
-	int n = 0, r = 0;
+	int n = 0, m, r = 0;
 
 	lws_cache_lock(cache); /* ------------------------------ cache { */
 
@@ -196,17 +196,21 @@ lws_cache_write_through(struct lws_cache_ttl_lru *cache,
 		 * refused the item (eg, a backing store payload size cap) is
 		 * not hidden by an inner level that accepted it
 		 */
-		if (!levels[n]->info.ops->write(levels[n], specific_key,
-						source, size, expiry, ppay))
+		m = levels[n]->info.ops->write(levels[n], specific_key,
+					       source, size, expiry, ppay);
+		if (!m)
 			continue;
 
 		r = 1;
 
 		/*
 		 * This level refused the new item, but it must not keep
-		 * serving the old one either
+		 * serving the old one either.  If it only could not take it
+		 * now, eg, because another process has the cookie jar locked,
+		 * the old one stays: the others that share the backing store
+		 * are better off with that than with none.
 		 */
-		if (levels[n] != cache)
+		if (m > 0 && levels[n] != cache)
 			levels[n]->info.ops->invalidate(levels[n],
 							specific_key);
 	}

@@ -1038,7 +1038,7 @@ lws_cache_nscookiejar_write(struct lws_cache_ttl_lru *_c,
 	if (nsc_regen(cache, tag, source, size)) {
 		lwsl_warn("%s: regen failed\n", __func__);
 
-		return 1;
+		return -1; /* the jar is as it was */
 	}
 
 	return 0;

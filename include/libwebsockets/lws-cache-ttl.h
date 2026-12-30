@@ -322,7 +322,9 @@ struct lws_cache_ops {
 	(*write)(struct lws_cache_ttl_lru *cache, const char *specific_key,
 		 const uint8_t *source, size_t size, lws_usec_t expiry,
 		 void **ppvoid);
-	/**< create an entry in the cache level according to the given info */
+	/**< create an entry in the cache level according to the given info.
+	 * Returns 0 if OK, > 0 if the level can't hold this item, or < 0 if it
+	 * was only unable to store it now, and still has what it had before */
 	int
 	(*tag_match)(struct lws_cache_ttl_lru *cache, const char *wc,
 		     const char *tag, char lookup_rules);

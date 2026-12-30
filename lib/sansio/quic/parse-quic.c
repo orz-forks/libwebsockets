@@ -1486,14 +1486,30 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 			/*
 			 * A peer's stream reset before any of it reached us is
 			 * as finished as one we closed: what it sent before
-			 * the reset may still arrive, and must not open it
+			 * the reset may still arrive, and must not open it,
+			 * nor may the reset count twice if it comes again
 			 */
-			if (is_peer_initiated && !wsi_child &&
-			    lws_quic_idtr_open(&qn->peer_opened[
-					is_unidirectional ? 1 : 0], stream_id >> 2)) {
-				lws_quic_enter_closing_state(nwsi,
-					LWS_QUIC_ERR_INTERNAL_ERROR, type, 0);
-				return -1;
+			if (is_peer_initiated && !lws_quic_idtr_is_opened(
+					&qn->peer_opened[is_unidirectional ? 1 : 0],
+					stream_id >> 2)) {
+				if (lws_quic_idtr_open(&qn->peer_opened[
+						is_unidirectional ? 1 : 0],
+						stream_id >> 2)) {
+					lws_quic_enter_closing_state(nwsi,
+						LWS_QUIC_ERR_INTERNAL_ERROR,
+						type, 0);
+					return -1;
+				}
+
+				/* the connection's first one has its wsi already */
+				if (!wsi_child &&
+				    lws_quic_peer_stream_reset_unseen(nwsi,
+						stream_id, final_size)) {
+					lws_quic_enter_closing_state(nwsi,
+						LWS_QUIC_ERR_FLOW_CONTROL_ERROR,
+						type, 0);
+					return -1;
+				}
 			}
 
 			if (wsi_child && wsi_child->quic.qs) {
@@ -1666,6 +1682,14 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 			if (!consumed) return -1;
 			pos += consumed;
 			lwsl_wsi_info(nwsi, "QUIC RX: Parsed STOP_SENDING! stream_id %llu", (unsigned long long)stream_id);
+			/*
+			 * Before any of a peer's stream reached us there is
+			 * nothing to end, also not for the connection's first
+			 * one, that has its wsi already
+			 */
+			if (is_peer_initiated && !lws_quic_idtr_is_opened(
+					&qn->peer_opened[0], stream_id >> 2))
+				wsi_child = NULL;
 			if (wsi_child) {
 				lwsl_wsi_notice(wsi_child, "QUIC RX: Stream closed by peer via STOP_SENDING");
 				/*

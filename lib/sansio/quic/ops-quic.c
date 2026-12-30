@@ -7097,6 +7097,52 @@ lws_quic_reset_budget_spend(struct lws *nwsi, struct lws *child)
 #endif
 }
 
+/*
+ * A stream the peer opened is over.  Its credit comes back to the peer, but
+ * only with the MAX_STREAMS saying so: until that goes out, the peer is held
+ * to the limit it was told (RFC 9000 4.6, lws_quic_peer_stream_over_limit()),
+ * so ending a stream, eg, by resetting it, can't be what lets the peer open
+ * the next one.  Credit is given back in batches of an eighth of the initial
+ * limit, so a peer opening and ending streams as fast as it can waits for our
+ * MAX_STREAMS every so many of them, rather than us sending one for each.
+ */
+static void
+lws_quic_peer_stream_ended(struct lws *nwsi, int unidi)
+{
+	struct lws_quic_netconn *qn = nwsi->quic.qn;
+	uint64_t *credit = unidi ? &qn->max_streams_unidi_local :
+				   &qn->max_streams_bidi_local,
+		 adv = unidi ? qn->max_streams_unidi_adv :
+			       qn->max_streams_bidi_adv,
+		 batch = (unidi ? qn->max_streams_unidi_window :
+				  qn->max_streams_bidi_window) / 8;
+
+	(*credit)++;
+	if (*credit - adv >= (batch ? batch : 1))
+		lws_quic_queue_max_streams(nwsi, unidi);
+}
+
+int
+lws_quic_peer_stream_reset_unseen(struct lws *nwsi, uint64_t stream_id,
+				  uint64_t final_size)
+{
+	struct lws_quic_netconn *qn = nwsi->quic.qn;
+
+	/* no MAX_STREAM_DATA raised the limit of a stream we never saw */
+	if (final_size > LWS_QUIC_DEFAULT_WINDOW ||
+	    qn->highest_rx_offset + final_size > qn->rx_max_data)
+		return 1;
+
+	if (final_size) {
+		qn->highest_rx_offset += final_size;
+		lws_wsi_tx_credit(nwsi, LWSTXCR_PEER_TO_US, (int)final_size);
+	}
+
+	lws_quic_peer_stream_ended(nwsi, (stream_id & 2) != 0);
+
+	return 0;
+}
+
 void
 lws_quic_stream_cleanup(struct lws *wsi)
 {
@@ -7302,34 +7348,8 @@ lws_quic_stream_cleanup(struct lws *wsi)
 			lws_quic_reset_budget_spend(nwsi, wsi);
 #endif
 
-		/* If this was a remote-initiated stream, increase our limit and notify peer */
-		if (is_remote_initiated) {
-			uint64_t *credit = is_unidirectional ?
-					&qn->max_streams_unidi_local :
-					&qn->max_streams_bidi_local,
-				 adv = is_unidirectional ?
-					qn->max_streams_unidi_adv :
-					qn->max_streams_bidi_adv,
-				 batch = (is_unidirectional ?
-					qn->max_streams_unidi_window :
-					qn->max_streams_bidi_window) / 8;
-
-			/*
-			 * The stream's credit comes back to the peer, but only
-			 * with the MAX_STREAMS saying so: until that goes out,
-			 * the peer is held to the limit it was told (RFC 9000
-			 * 4.6, lws_quic_peer_stream_over_limit()), so ending a
-			 * stream, eg, by resetting it, can't be what lets the
-			 * peer open the next one.  Credit is given back in
-			 * batches of an eighth of the initial limit, so a peer
-			 * opening and ending streams as fast as it can waits
-			 * for our MAX_STREAMS every so many of them, rather
-			 * than us sending one for each.
-			 */
-			(*credit)++;
-			if (*credit - adv >= (batch ? batch : 1))
-				lws_quic_queue_max_streams(nwsi, is_unidirectional);
-		}
+		if (is_remote_initiated)
+			lws_quic_peer_stream_ended(nwsi, is_unidirectional);
 
 		/*
 		 * Only drop our queued / in-flight frames for the stream if we

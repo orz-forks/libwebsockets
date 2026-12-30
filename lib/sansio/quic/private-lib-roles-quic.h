@@ -1244,6 +1244,17 @@ void
 lws_quic_frame_pend_first(struct lws_quic_netconn *qn, int level,
 			  struct lws_quic_tx_frame *f);
 
+/*
+ * The peer reset a stream it opened before any of it reached us, eg, as what it
+ * had queued for it never went out.  There is no wsi for the stream to clean up,
+ * but the peer counts the final size against the connection's limit (RFC 9000
+ * 4.5) and the stream against the limit of those, so both have to come back to
+ * it.  Nonzero if the final size is past what we let it send.
+ */
+int
+lws_quic_peer_stream_reset_unseen(struct lws *nwsi, uint64_t stream_id,
+				  uint64_t final_size);
+
 /* tell the peer the stream limit _local we will give it now */
 void
 lws_quic_queue_max_streams(struct lws *nwsi, int unidi);

@@ -256,7 +256,7 @@ __lws_set_timeout(struct lws *wsi, enum pending_timeout reason, int secs)
 
 	if (reason == PENDING_TIMEOUT_HTTP_KEEPALIVE_IDLE && secs > 0) {
 		if (wsi->immortal_substream_count > 0) {
-			lwsl_wsi_info(wsi, "Refusing to set idle keepalive timeout because it has %d immortal substreams", wsi->immortal_substream_count);
+			lwsl_wsi_info(wsi, "Refusing to set idle keepalive timeout because it has %u immortal substreams", (unsigned int)wsi->immortal_substream_count);
 			return;
 		}
 	}
@@ -310,7 +310,7 @@ lws_set_timeout(struct lws *wsi, enum pending_timeout reason, int secs)
 
 	if (reason == PENDING_TIMEOUT_HTTP_KEEPALIVE_IDLE && secs > 0) {
 		if (wsi->immortal_substream_count > 0) {
-			lwsl_wsi_info(wsi, "Refusing to set idle keepalive timeout because it has %d immortal substreams", wsi->immortal_substream_count);
+			lwsl_wsi_info(wsi, "Refusing to set idle keepalive timeout because it has %u immortal substreams", (unsigned int)wsi->immortal_substream_count);
 			lws_context_unlock(pt->context);
 			return;
 		}

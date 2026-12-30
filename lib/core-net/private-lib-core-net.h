@@ -1531,6 +1531,7 @@ struct lws {
 #endif
 	unsigned int			cache_secs;
 	int				close_cause_arg; /* errno, timeout... */
+	uint32_t			immortal_substream_count;
 
 
 	unsigned int			close_decided:1; /* LWS_TO_KILL_ASYNC set */
@@ -1650,7 +1651,6 @@ struct lws {
 #if defined(LWS_WITH_CGI) || defined(LWS_WITH_CLIENT)
 	char reason_bf; /* internal writeable callback reason bitfield */
 #endif
-	uint8_t immortal_substream_count;
 
 };
 

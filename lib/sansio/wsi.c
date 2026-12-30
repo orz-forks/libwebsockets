@@ -2227,8 +2227,8 @@ void lws_http_close_immortal(struct lws *wsi) {
 	wsi->mux_stream_immortal = 0;
 
 	nwsi = lws_get_network_wsi(wsi);
-	lwsl_wsi_debug(wsi, "%s (%d)", lws_wsi_tag(nwsi),
-			nwsi->immortal_substream_count);
+	lwsl_wsi_debug(wsi, "%s (%u)", lws_wsi_tag(nwsi),
+			(unsigned int)nwsi->immortal_substream_count);
 	assert(nwsi->immortal_substream_count);
 	nwsi->immortal_substream_count--;
 	if (nwsi->immortal_substream_count)
@@ -2271,12 +2271,11 @@ void lws_mux_mark_immortal(struct lws *wsi) {
 	if (!nwsi)
 		return;
 
-	lwsl_wsi_debug(wsi, "%s (%d)\n", lws_wsi_tag(nwsi),
-			nwsi->immortal_substream_count);
+	lwsl_wsi_debug(wsi, "%s (%u)\n", lws_wsi_tag(nwsi),
+			(unsigned int)nwsi->immortal_substream_count);
 
 	wsi->mux_stream_immortal = 1;
-	assert(nwsi->immortal_substream_count < 255); /* largest count */
-	 nwsi->immortal_substream_count++;
+	nwsi->immortal_substream_count++;
 	if (nwsi->immortal_substream_count == 1)
 		lws_set_timeout(nwsi, NO_PENDING_TIMEOUT, 0);
 }

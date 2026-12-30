@@ -1530,6 +1530,11 @@ struct lws {
 
 #if defined(LWS_WITH_CLIENT)
 	int				flags;
+	/*
+	 * The h2 connection we were queued on takes no more streams: open so
+	 * many at once at first if we make another, 0: no such limit
+	 */
+	uint32_t			cli_h2_calm_lim;
 #endif
 	unsigned int			cache_secs;
 	int				close_cause_arg; /* errno, timeout... */

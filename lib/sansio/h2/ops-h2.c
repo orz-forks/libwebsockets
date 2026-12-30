@@ -821,6 +821,7 @@ rops_destroy_role_h2(struct lws *wsi)
 			lws_h2_hpack_sink_destroy(wsi);
 #if defined(LWS_WITH_CLIENT)
 			lws_sul_cancel(&wsi->h2.h2n->sul_calm);
+			lws_sul_cancel(&wsi->h2.h2n->sul_run);
 #endif
 			lws_mux_sids_destroy(&wsi->h2.h2n->sids);
 			lws_free_set_NULL(wsi->h2.h2n);
@@ -1045,6 +1046,15 @@ rops_close_kill_connection_h2(struct lws *wsi, enum lws_close_status reason)
 			if (nwsi && lwsi_role_client(nwsi) &&
 			    wsi->h2.END_STREAM)
 				lws_h2_client_stream_ended_well(nwsi);
+
+			if (nwsi && lwsi_role_client(nwsi) && h2n) {
+				lws_h2_client_once_done(nwsi, wsi);
+				if (!wsi->mux.my_sid) {
+					/* it never sent its HEADERS */
+					h2n->run_unsent--;
+					lws_h2_client_queue_check(nwsi);
+				}
+			}
 
 			/*
 			 * A stream slot on the connection is free: if client

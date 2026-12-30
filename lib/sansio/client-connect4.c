@@ -198,8 +198,13 @@ send_hs:
 		 * applies its queue when its first SETTINGS arrive
 		 */
 		if (lws_wsi_is_mux_nwsi(wsi_piggyback) &&
-		    lws_wsi_client_nwsi_migrated(wsi_piggyback))
+		    lws_wsi_client_nwsi_migrated(wsi_piggyback)) {
 			lws_wsi_mux_queue_deadline(wsi_piggyback);
+#if defined(LWS_ROLE_H2)
+			if (lwsi_role_h2(wsi_piggyback))
+				lws_h2_client_queue_check(wsi_piggyback);
+#endif
+		}
 #endif
 
 		lwsl_wsi_info(wsi, "waiting to send hdrs (par state 0x%x)",

@@ -27,6 +27,17 @@ by, until it is back at the server's limit.  The stream that was reset fails to
 the user code as with any other error: `lws_h2_get_peer_rst_status()` tells why,
 and the user code decides if it can send the request again.
 
+Node's server ends the connection, with all that is on it, when it resets more
+than 100 new streams in a row like that.  So lws opens at most 100 after the last
+one that it knows the server took, because it answered it, or because it answered
+a PING sent after it and did not reset it.  That PING is only sent if requests
+wait for their turn.  If the server did reset 100 in a row, those that wait go on
+another connection.
+
+Requests that the user code can't send again, such as POSTs, do not wait for that
+while the server has not answered any of them, and at most a few others are open:
+they have the best chance to be taken if they go at once.
+
 ## h1 queueing
 
 The initial wsi to start the network connection becomes the "leader" that

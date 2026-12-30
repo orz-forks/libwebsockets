@@ -286,6 +286,18 @@ struct lws_h2_netconn {
 	struct lws *calm_nwsi; /* whose h2n this is, for sul_calm */
 	uint32_t calm_lim;
 	uint32_t calm_ended; /* streams that ended well since it last changed */
+	/*
+	 * How far we went past the last stream we know the server took: see
+	 * lws_h2_client_run()
+	 */
+	lws_sorted_usec_list_t sul_run;
+	uint32_t run_taken_sid; /* that stream */
+	uint32_t run_reset_sid; /* the last reset with ENHANCE_YOUR_CALM */
+	uint32_t run_ping_sid; /* the last before the PING we sent, 0: none */
+	uint32_t run_unsent; /* streams whose HEADERS did not go yet */
+	uint8_t run_ping_acked:1;
+	uint32_t run_once; /* open streams with h2.run_once */
+	uint8_t run_busy; /* see lws_h2_client_opening() */
 #endif
 	uint8_t pps_tx_budget; /* left to send this tx pass */
 	uint8_t pps_tx_pass:1; /* the tx pass sent protocol packets */
@@ -429,6 +441,8 @@ struct _lws_h2_related {
 	uint8_t			told_write_after_end:1;
 	/* our RST_STREAM for it is queued or sent: it gets no other */
 	uint8_t			rst_queued:1;
+	/* as a client: it goes only once, and was not answered yet */
+	uint8_t			run_once:1;
 	/*
 	 * Transmit-side duplicate-pseudoheader detection.  Reset to 0 at the
 	 * start of each HEADERS block build; each pseudo-header add sets its
@@ -529,9 +543,13 @@ struct lws *
 lws_wsi_h2_adopt(struct lws *parent_wsi, struct lws *wsi);
 #if defined(LWS_WITH_CLIENT)
 uint32_t
-lws_h2_client_stream_lim(struct lws *nwsi);
+lws_h2_client_stream_lim(struct lws *nwsi, struct lws *wsi);
 void
 lws_h2_client_stream_ended_well(struct lws *nwsi);
+void
+lws_h2_client_queue_check(struct lws *nwsi);
+void
+lws_h2_client_once_done(struct lws *nwsi, struct lws *wsi);
 #endif
 int
 lws_handle_POLLOUT_event_h2(struct lws *wsi);

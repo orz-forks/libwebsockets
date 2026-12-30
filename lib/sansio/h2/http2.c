@@ -526,6 +526,9 @@ __lws_wsi_server_new(struct lws_vhost *vh, struct lws *parent_wsi,
  */
 #define LWS_H2_CALM_US LWS_US_PER_SEC
 
+/* what our own PING says, that of a keepalive is the time */
+static const uint8_t h2_run_ping[8] = { 'l', 'w', 's', ' ', 'r', 'u', 'n', 0 };
+
 static void
 lws_h2_client_calm_raise(struct lws_h2_netconn *h2n)
 {
@@ -581,13 +584,246 @@ lws_h2_client_stream_ended_well(struct lws *nwsi)
 		lws_h2_client_calm_raise(h2n);
 }
 
-uint32_t
-lws_h2_client_stream_lim(struct lws *nwsi)
+/*
+ * Node's server ends the connection, with all that is on it, when it resets more
+ * than 100 new streams in a row with ENHANCE_YOUR_CALM.  They can all be on
+ * their way before the first of the resets is here.  So we open no more than
+ * that many after the last stream we know the server took: that is the run.
+ *
+ * It took a stream if it answers it.  That may be long after, so if others wait
+ * we also send a PING, which the server answers at once.  If it reset the
+ * streams before the PING, their resets come right behind that answer.
+ */
+#define LWS_H2_RUN_MAX 100
+/* so many others don't hold back streams that go only once */
+#define LWS_H2_RUN_FEW 5
+/* how long we wait for what comes right behind */
+#define LWS_H2_RUN_SETTLE_US (1 * LWS_US_PER_MS)
+
+static uint32_t
+lws_h2_client_run(const struct lws_h2_netconn *h2n)
+{
+	/* our sids are odd, the first is 1 */
+	return h2n->run_unsent + (h2n->highest_sid_opened + 1) / 2 -
+	       (h2n->run_taken_sid + 1) / 2;
+}
+
+/* did the server reset all of the run, and may it not get longer? */
+static int
+lws_h2_client_run_reset_all(const struct lws_h2_netconn *h2n)
+{
+	return !h2n->run_unsent && h2n->run_reset_sid == h2n->highest_sid_opened &&
+	       lws_h2_client_run(h2n) >= LWS_H2_RUN_MAX;
+}
+
+/*
+ * The user code can not send it again if it is reset, as the server may have
+ * acted on it (RFC 9110 9.2.2)
+ */
+static int
+lws_h2_client_goes_once(struct lws *wsi)
+{
+	static const char * const again[] = { "GET", "HEAD", "OPTIONS", "TRACE",
+					      "PUT", "DELETE" };
+	const char *m = lws_wsi_client_stash_item(wsi, CIS_METHOD,
+						  _WSI_TOKEN_CLIENT_METHOD);
+	unsigned int n;
+
+	if (!m)
+		return 0;
+
+	for (n = 0; n < LWS_ARRAY_SIZE(again); n++)
+		if (!strcmp(m, again[n]))
+			return 0;
+
+	return 1;
+}
+
+/*
+ * wsi is a stream of nwsi now.  Of those that go only once, most are taken if
+ * they go at once: the server has answered none of them yet, so its answers
+ * don't fill its memory.  Count what else may do that, from when there were
+ * only few streams.
+ */
+static void
+lws_h2_client_opening(struct lws *nwsi, struct lws *wsi)
 {
 	struct lws_h2_netconn *h2n = nwsi->h2.h2n;
-	uint32_t lim = h2n->peer_set.s[H2SET_MAX_CONCURRENT_STREAMS];
+	uint32_t others = (uint32_t)lws_wsi_mux_child_count(nwsi) - 1;
 
-	return h2n->calm_lim && h2n->calm_lim < lim ? h2n->calm_lim : lim;
+	if (others <= LWS_H2_RUN_FEW)
+		h2n->run_busy = (uint8_t)(others > h2n->run_once ?
+						others - h2n->run_once : 0);
+
+	if (lws_h2_client_goes_once(wsi)) {
+		wsi->h2.run_once = 1;
+		h2n->run_once++;
+	} else
+		if (h2n->run_busy <= LWS_H2_RUN_FEW)
+			h2n->run_busy++;
+}
+
+/* wsi was answered, or it is gone */
+void
+lws_h2_client_once_done(struct lws *nwsi, struct lws *wsi)
+{
+	struct lws_h2_netconn *h2n = nwsi->h2.h2n;
+
+	if (!wsi->h2.run_once)
+		return;
+
+	wsi->h2.run_once = 0;
+	h2n->run_once--;
+	if (h2n->run_busy <= LWS_H2_RUN_FEW)
+		h2n->run_busy++;
+}
+
+/* how many streams there may be with wsi, that is to be the next */
+uint32_t
+lws_h2_client_stream_lim(struct lws *nwsi, struct lws *wsi)
+{
+	struct lws_h2_netconn *h2n = nwsi->h2.h2n;
+	uint32_t lim = h2n->peer_set.s[H2SET_MAX_CONCURRENT_STREAMS],
+		 n = (uint32_t)lws_wsi_mux_child_count(nwsi), run;
+
+	if (h2n->calm_lim && h2n->calm_lim < lim)
+		lim = h2n->calm_lim;
+
+	if (lws_h2_client_run_reset_all(h2n))
+		/* it goes on another, see lws_h2_client_run_cb() */
+		return n < lim ? n : lim;
+
+	if (h2n->run_busy <= LWS_H2_RUN_FEW && lws_h2_client_goes_once(wsi))
+		return lim;
+
+	run = lws_h2_client_run(h2n);
+	if (run < LWS_H2_RUN_MAX)
+		n += LWS_H2_RUN_MAX - run;
+	else if (!n)
+		/* eg, the app dropped them all: nothing else will tell */
+		n = 1;
+
+	return n < lim ? n : lim;
+}
+
+/*
+ * The server reset all of the run: this connection ends as its streams do, and
+ * those that wait go on another
+ */
+static void
+lws_h2_client_run_over(struct lws *nwsi)
+{
+	uint32_t n = (uint32_t)lws_wsi_mux_child_count(nwsi);
+
+	nwsi->peer_goaway = 1;
+
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			lws_dll2_get_head(&nwsi->dll2_cli_txn_queue_owner)) {
+		lws_container_of(d, struct lws,
+				 dll2_cli_txn_queue)->cli_h2_calm_lim = n ? n : 1;
+	} lws_end_foreach_dll(d);
+
+	lws_client_conn_over(nwsi);
+	lws_wsi_mux_client_idle_check(nwsi);
+}
+
+static void
+lws_h2_client_run_cb(lws_sorted_usec_list_t *sul)
+{
+	struct lws_h2_netconn *h2n = lws_container_of(sul,
+					struct lws_h2_netconn, sul_run);
+	struct lws *nwsi = h2n->calm_nwsi;
+
+	if (h2n->run_ping_acked) {
+		/* it was taken, if it was not reset */
+		if (h2n->run_reset_sid < h2n->run_ping_sid &&
+		    h2n->run_taken_sid < h2n->run_ping_sid)
+			h2n->run_taken_sid = h2n->run_ping_sid;
+		h2n->run_ping_sid = 0;
+		h2n->run_ping_acked = 0;
+	}
+
+	if (lwsi_close_started(nwsi) || lwsi_skt_unusable(nwsi) ||
+	    lws_dll2_is_empty(&nwsi->dll2_cli_txn_queue_owner))
+		return;
+
+	if (lws_h2_client_run_reset_all(h2n)) {
+		lws_h2_client_run_over(nwsi);
+		return;
+	}
+
+	lws_wsi_mux_apply_queue(nwsi);
+	lws_h2_client_queue_check(nwsi);
+}
+
+/* we know more about the run: go on when we have read what came with that */
+static void
+lws_h2_client_run_changed(struct lws *nwsi)
+{
+	struct lws_h2_netconn *h2n = nwsi->h2.h2n;
+
+	if (!lws_dll2_is_detached(&h2n->sul_run.list))
+		return;
+
+	h2n->calm_nwsi = nwsi;
+	lws_sul_schedule(nwsi->a.context, nwsi->tsi, &h2n->sul_run,
+			 lws_h2_client_run_cb, LWS_H2_RUN_SETTLE_US);
+}
+
+/* something waits for a stream: see that we learn if the server took the run */
+void
+lws_h2_client_queue_check(struct lws *nwsi)
+{
+	struct lws_h2_netconn *h2n = nwsi->h2.h2n;
+	struct lws_h2_protocol_send *pps;
+
+	if (!h2n || nwsi->peer_goaway || lwsi_close_started(nwsi) ||
+	    lwsi_skt_unusable(nwsi) || h2n->run_unsent || h2n->run_ping_sid ||
+	    lws_dll2_is_empty(&nwsi->dll2_cli_txn_queue_owner) ||
+	    lws_h2_client_run(h2n) < LWS_H2_RUN_MAX)
+		return;
+
+	if (lws_h2_client_run_reset_all(h2n)) {
+		/* our caller may still need what is queued to be there */
+		lws_h2_client_run_changed(nwsi);
+		return;
+	}
+
+	pps = lws_h2_new_pps(LWS_H2_PPS_PING);
+	if (!pps)
+		return;
+
+	memcpy(pps->u.ping.ping_payload, h2_run_ping, sizeof(h2_run_ping));
+	h2n->run_ping_sid = h2n->highest_sid_opened;
+	h2n->run_ping_acked = 0;
+	lws_pps_schedule(nwsi, pps);
+}
+
+static void
+lws_h2_client_run_taken(struct lws *nwsi, uint32_t sid)
+{
+	struct lws_h2_netconn *h2n = nwsi->h2.h2n;
+
+	if (sid <= h2n->run_taken_sid || sid > h2n->highest_sid_opened)
+		return;
+
+	h2n->run_taken_sid = sid;
+	if (!lws_dll2_is_empty(&nwsi->dll2_cli_txn_queue_owner))
+		lws_h2_client_run_changed(nwsi);
+}
+
+static void
+lws_h2_client_run_reset(struct lws *nwsi, uint32_t sid)
+{
+	struct lws_h2_netconn *h2n = nwsi->h2.h2n;
+
+	/* resets are in the order of the streams, it took those between */
+	if (sid > h2n->run_reset_sid + 2)
+		lws_h2_client_run_taken(nwsi, sid - 2);
+	if (sid > h2n->run_reset_sid)
+		h2n->run_reset_sid = sid;
+	if (!lws_dll2_is_empty(&nwsi->dll2_cli_txn_queue_owner))
+		lws_h2_client_run_changed(nwsi);
 }
 #endif
 
@@ -606,7 +842,7 @@ lws_wsi_h2_adopt(struct lws *parent_wsi, struct lws *wsi)
 	 */
 #if defined(LWS_WITH_CLIENT)
 	if (lwsi_role_client(parent_wsi))
-		lim = lws_h2_client_stream_lim(parent_wsi);
+		lim = lws_h2_client_stream_lim(parent_wsi, wsi);
 	else
 #endif
 		lim = parent_wsi->h2.h2n->our_set.s[H2SET_MAX_CONCURRENT_STREAMS];
@@ -662,6 +898,13 @@ lws_wsi_h2_adopt(struct lws *parent_wsi, struct lws *wsi)
 		goto bail1;
 
 	lws_wsi_event_role(wsi, LWS_WSIEV_MUX_STREAM_ADOPTED, &role_ops_h2);
+
+#if defined(LWS_WITH_CLIENT)
+	if (lwsi_role_client(parent_wsi) && !wsi->mux.my_sid) {
+		parent_wsi->h2.h2n->run_unsent++;
+		lws_h2_client_opening(parent_wsi, wsi);
+	}
+#endif
 
 	lws_callback_on_writable(wsi);
 
@@ -737,6 +980,16 @@ lws_h2_issue_preface(struct lws *wsi)
 	if (!pps)
 		return 1;
 	lws_pps_schedule(wsi, pps);
+
+#if defined(LWS_WITH_CLIENT)
+	if (wsi->cli_h2_calm_lim) {
+		h2n->calm_lim = wsi->cli_h2_calm_lim;
+		h2n->calm_nwsi = wsi;
+		wsi->cli_h2_calm_lim = 0;
+		lws_sul_schedule(wsi->a.context, wsi->tsi, &h2n->sul_calm,
+				 lws_h2_client_calm_cb, LWS_H2_CALM_US);
+	}
+#endif
 
 	lws_wsi_event(wsi, LWS_WSIEV_H2_PREFACE_SENT);
 
@@ -2228,11 +2481,15 @@ lws_h2_parse_frame_header(struct lws *wsi)
 #if defined(LWS_WITH_CLIENT)
 		if (lwsi_role_client(wsi)) {
 			if (h2n->sid) {
+				lws_h2_client_run_taken(wsi, h2n->sid);
+
 				h2n->swsi = lws_wsi_mux_from_id(wsi, h2n->sid);
 				lwsl_info("HEADERS: nwsi %s: sid %u mapped "
 					  "to wsi %s\n", lws_wsi_tag(wsi),
 					  (unsigned int)h2n->sid,
 					  lws_wsi_tag(h2n->swsi));
+				if (h2n->swsi)
+					lws_h2_client_once_done(wsi, h2n->swsi);
 				if (!h2n->swsi) {
 					/*
 					 * The stream is gone -- typically we
@@ -2809,6 +3066,9 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 				lwsl_info("%s: SETTINGS ack PPS\n", __func__);
 				wsi->h2_acked_settings = 1;
 			}
+
+			/* his own request is the first stream */
+			lws_h2_client_opening(wsi, h2n->swsi);
 
 			/* also attach any queued guys */
 
@@ -3466,9 +3726,17 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 		break;
 
 	case LWS_H2_FRAME_TYPE_PING:
-		if (h2n->flags & LWS_H2_FLAG_SETTINGS_ACK)
+		if (h2n->flags & LWS_H2_FLAG_SETTINGS_ACK) {
 			lws_validity_confirmed(wsi);
-		else {
+#if defined(LWS_WITH_CLIENT)
+			if (h2n->run_ping_sid &&
+			    !memcmp(h2n->ping_payload, h2_run_ping,
+				    sizeof(h2_run_ping))) {
+				h2n->run_ping_acked = 1;
+				lws_h2_client_run_changed(wsi);
+			}
+#endif
+		} else {
 			/* they're sending us a ping request */
 			struct lws_h2_protocol_send *pps =
 					lws_h2_new_pps(LWS_H2_PPS_PONG);
@@ -3619,6 +3887,15 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 		lwsl_info("LWS_H2_FRAME_TYPE_RST_STREAM: sid %u: reason 0x%x\n",
 			  (unsigned int)h2n->sid,
 			  (unsigned int)h2n->hpack_e_dep);
+#if defined(LWS_WITH_CLIENT)
+		/* also if we ended the stream meanwhile */
+		if (lwsi_role_client(wsi)) {
+			if (h2n->hpack_e_dep == H2_ERR_ENHANCE_YOUR_CALM)
+				lws_h2_client_run_reset(wsi, h2n->sid);
+			else
+				lws_h2_client_run_taken(wsi, h2n->sid);
+		}
+#endif
 		if (h2n->swsi) {
 			/*
 			 * Did he reset it before we were done answering it?
@@ -4362,12 +4639,9 @@ do_windows:
 				break;
 
 			case LWS_H2_FRAME_TYPE_PING:
-				if (h2n->flags & LWS_H2_FLAG_SETTINGS_ACK) { // ack
-				} else { /* they're sending us a ping request */
-					if (h2n->count > 8)
-						return 1;
-					h2n->ping_payload[h2n->count - 1] = c;
-				}
+				if (h2n->count > 8)
+					return 1;
+				h2n->ping_payload[h2n->count - 1] = c;
 				break;
 
 			case LWS_H2_FRAME_TYPE_WINDOW_UPDATE:
@@ -4550,6 +4824,7 @@ lws_h2_client_handshake_composed(struct lws *wsi, uint8_t *buf, size_t size)
 	if (!wsi->mux.my_sid) {
 		wsi->mux.my_sid = sid;
 		lws_mux_sid_add(&nwsi->h2.h2n->sids, wsi);
+		nwsi->h2.h2n->run_unsent--;
 	}
 	if (sid > nwsi->h2.h2n->highest_sid_opened)
 		nwsi->h2.h2n->highest_sid_opened = sid;
@@ -4835,6 +5110,7 @@ lws_h2_client_handshake_composed(struct lws *wsi, uint8_t *buf, size_t size)
 		return 1;
 
 	lws_h2_state(wsi, LWS_H2_STATE_OPEN);
+	lws_h2_client_queue_check(nwsi);
 
 	/* what the ah gets from here is the response's */
 	lws_header_table_rx_snapshot(wsi);

@@ -1160,6 +1160,9 @@ lws_vhost_active_conns(struct lws *wsi, struct lws **nwsi, const char *adsin)
 					  &w->dll2_cli_txn_queue_owner);
 			wsi->cli_conn_us = lws_wsi_now(wsi);
 			wsi->cli_queue_seen = 0;
+			/* one that was reset may have been back first */
+			if (wsi->cli_h2_calm_lim)
+				w->cli_h2_calm_lim = wsi->cli_h2_calm_lim;
 
 			/*
 			 * An h2 / h3 leader kept warm in IDLING whose adopt was

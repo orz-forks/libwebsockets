@@ -1023,9 +1023,13 @@ lws_vhost_active_conns(struct lws *wsi, struct lws **nwsi, const char *adsin)
 #if defined(LWS_WITH_HTTP2)
 			/*
 			 * h2: if in usable state already: just use it without
-			 *     going through the queue
+			 *     going through the queue.  Unless others wait
+			 *     there: they were first, and there may be room
+			 *     for us before they had their turn, see
+			 *     lws_h2_client_stream_lim()
 			 */
 			if (lwsi_role_h2(w) && lws_wsi_client_nwsi_migrated(w) &&
+			    lws_dll2_is_empty(&w->dll2_cli_txn_queue_owner) &&
 			    (lwsi_state(w) == LRS_H2_WAITING_TO_SEND_HEADERS ||
 			     lwsi_state(w) == LRS_ESTABLISHED ||
 			     lwsi_state(w) == LRS_IDLING)) {

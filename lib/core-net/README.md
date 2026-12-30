@@ -38,6 +38,9 @@ Requests that the user code can't send again, such as POSTs, do not wait for tha
 while the server has not answered any of them, and at most a few others are open:
 they have the best chance to be taken if they go at once.
 
+Requests that wait go in the order they were made.  One made later waits behind them,
+also if there is room for it already, or if it is a POST.
+
 ## h1 queueing
 
 The initial wsi to start the network connection becomes the "leader" that

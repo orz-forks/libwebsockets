@@ -1176,6 +1176,11 @@ skip:
  * receiver.  Frames with zero length with the END_STREAM flag set (that
  * is, an empty DATA frame) MAY be sent if there is no available space
  * in either flow-control window.
+ *
+ * Everyone who wants to send DATA asks here first.  A stream with credit of its
+ * own that is told it can't, as the connection has none or others wait for that
+ * already, gets another turn when it can.  One without waits for the
+ * WINDOW_UPDATE for the stream, and asks again then.
  */
 
 int
@@ -1189,6 +1194,17 @@ lws_h2_tx_cr_get(struct lws *wsi)
 
 	lwsl_info ("%s: %s: own tx credit %d: nwsi credit %d\n",
 		     __func__, lws_wsi_tag(wsi), c, (int)nwsi->txc.tx_cr);
+
+	if (c > 0 && nwsi != wsi &&
+	    (nwsi->txc.tx_cr <= 0 ||
+	     (nwsi->mux.credit_turn != wsi &&
+	      !lws_dll2_is_empty(&nwsi->mux.credit_wait_owner)))) {
+		if (lws_dll2_is_detached(&wsi->mux.credit_wait_list))
+			lws_dll2_add_tail(&wsi->mux.credit_wait_list,
+					  &nwsi->mux.credit_wait_owner);
+
+		return 0;
+	}
 
 	if (nwsi->txc.tx_cr < c)
 		c = nwsi->txc.tx_cr;
@@ -1242,8 +1258,8 @@ int lws_h2_frame_write(struct lws *wsi, int type, int flags,
 			 * at the flow-control table -- so park the whole
 			 * frame (header included) on the stream's buflist and
 			 * send it from the POLLOUT servicing loop once
-			 * WINDOW_UPDATE restores credit (which re-arms every
-			 * mux child).  Credit is consumed at drain time.
+			 * WINDOW_UPDATE restores credit.  Credit is consumed
+			 * at drain time.
 			 */
 			if (lws_buflist_append_segment(&wsi->buflist_out,
 					&buf[-LWS_H2_FRAME_HEADER_LENGTH],
@@ -3552,19 +3568,12 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 		/*
 		 * It may have changed sendability (depends on SID 0 tx credit
 		 * too)... of the one stream it is for, or if it is for the
-		 * connection, for us and any children waiting on us...
-		 * reassess blockage for all children first
+		 * connection, of those that wait for that: the connection asks
+		 * for all of them, see lws_h2_next_turn()
 		 */
-		if (eff_wsi != wsi) {
+		if (eff_wsi != wsi ||
+		    !lws_dll2_is_empty(&wsi->mux.credit_wait_owner))
 			lws_callback_on_writable(eff_wsi);
-		} else {
-			lws_start_foreach_dll(struct lws_dll2 *, d,
-				lws_dll2_get_head(&wsi->mux.child_list_owner)) {
-				struct lws *w = lws_container_of(d, struct lws,
-							 mux.sibling_list);
-				lws_callback_on_writable(w);
-			} lws_end_foreach_dll(d);
-		}
 
 		if (eff_wsi->txc.skint &&
 		    !lws_wsi_txc_check_skint(&eff_wsi->txc,

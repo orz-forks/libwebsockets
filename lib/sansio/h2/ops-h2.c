@@ -1526,6 +1526,34 @@ discard_and_close:
 }
 #endif
 
+/* who has waited longest for tx credit of the connection, if it has any now */
+
+static struct lws *
+lws_h2_credit_waiter(struct lws *nwsi)
+{
+	if (nwsi->txc.tx_cr <= 0 ||
+	    lws_dll2_is_empty(&nwsi->mux.credit_wait_owner))
+		return NULL;
+
+	return lws_container_of(lws_dll2_get_head(&nwsi->mux.credit_wait_owner),
+				struct lws, mux.credit_wait_list);
+}
+
+/*
+ * First those that asked for a turn, as many as are to have one this time: it
+ * may be for HEADERS, and the DATA of those that wait can fill the pipe
+ */
+
+static struct lws *
+lws_h2_next_turn(struct lws *nwsi, int asked)
+{
+	if (asked <= 0 || lws_dll2_is_empty(&nwsi->mux.pollout_owner))
+		return lws_h2_credit_waiter(nwsi);
+
+	return lws_container_of(lws_dll2_get_head(&nwsi->mux.pollout_owner),
+				struct lws, mux.pollout_list);
+}
+
 /*
  * we are the 'network wsi' for potentially many muxed child wsi with
  * no network connection of their own, who have to use us for all their
@@ -1564,7 +1592,8 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 	 * re-arm on every visit alternate for as long as the pipe is not
 	 * choked.  The bound is the count at pass start: every child then
 	 * waiting is seen once, and those a callback adds or re-arms are
-	 * picked up on a future pass.
+	 * picked up on a future pass.  Those that wait for credit come on top
+	 * of that.
 	 *
 	 * A callback may close any of the others: nothing is held across it,
 	 * the next one is whoever is the head by then.
@@ -1576,22 +1605,27 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 	 * second iteration on we re-check before the next sibling, so writes
 	 * that re-arm via 'continue' are still gated the next time round.
 	 * Not after one that had nothing it could write: the pipe is as it was,
-	 * and asking is a syscall, while the peer giving the connection credit
-	 * brings all of them here.
+	 * and asking is a syscall, while each that wrote with the last of the
+	 * credit comes here once more to find that out.
 	 */
 	int check_choked = 0,
 	    remaining = (int)wsi->mux.pollout_owner.count;
-	while (remaining-- > 0 &&
-	       !lws_dll2_is_empty(&wsi->mux.pollout_owner)) {
-		struct lws *w = lws_container_of(
-				lws_dll2_get_head(&wsi->mux.pollout_owner),
-				struct lws, mux.pollout_list);
+	struct lws *w;
 
+	while ((w = lws_h2_next_turn(wsi, remaining))) {
 		if (check_choked && lws_send_pipe_choked(wsi))
 			break;
 		check_choked = 1;
 
 		lwsl_debug("servicing child %s\n", lws_wsi_tag(w));
+
+		if (w->mux.requested_POLLOUT)
+			remaining--;
+		wsi->mux.credit_turn = NULL;
+		if (w == lws_h2_credit_waiter(wsi)) {
+			wsi->mux.credit_turn = w;
+			lws_dll2_remove(&w->mux.credit_wait_list);
+		}
 
 		/*
 		 * we're going to do writable callback for this child.
@@ -1646,8 +1680,8 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 				/* fully drained: let the user write */
 				lws_callback_on_writable(w);
 			/*
-			 * else still skint: stay quiet, the
-			 * WINDOW_UPDATE handler re-arms every child
+			 * else still skint: stay quiet, a WINDOW_UPDATE
+			 * brings it back here
 			 */
 			continue;
 		}
@@ -1700,8 +1734,8 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 			enum lws_write_protocol wp = LWS_WRITE_HTTP;
 
 			/*
-			 * No window, no DATA: the WINDOW_UPDATE handler
-			 * re-arms every child, rather than us spinning here
+			 * No window, no DATA: a WINDOW_UPDATE brings it back,
+			 * rather than us spinning here
 			 */
 			if (lws_wsi_txc_check_skint(&w->txc,
 						    lws_h2_tx_cr_get(w)))
@@ -1987,11 +2021,11 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 			 * Once END_STREAM has gone out on a client stream
 			 * nothing more can be sent on it, so it has no use
 			 * for a writeable callback.  A WINDOW_UPDATE for the
-			 * connection or any stream re-arms every child (it
-			 * cannot know who was waiting for credit), and a user
-			 * given LWS_CALLBACK_CLIENT_HTTP_WRITEABLE again after
-			 * his final body write would write the body again:
-			 * DATA on a half-closed stream, GOAWAY from the peer.
+			 * stream re-arms it (it cannot know if the stream was
+			 * waiting for credit), and a user given
+			 * LWS_CALLBACK_CLIENT_HTTP_WRITEABLE again after his
+			 * final body write would write the body again: DATA on
+			 * a half-closed stream, GOAWAY from the peer.
 			 */
 			if (w->h2.h2_state == LWS_H2_STATE_HALF_CLOSED_LOCAL ||
 			    w->h2.h2_state == LWS_H2_STATE_CLOSED) {
@@ -2030,8 +2064,7 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 		 * nothing for it to write.  But a stream can be asked to write
 		 * while it is still reading its headers, eg, by the
 		 * WINDOW_UPDATE granting the new stream its window, queued as
-		 * its HEADERS arrive, or by the peer's WINDOW_UPDATE on stream
-		 * 0 re-arming every child.  That must not reach the user as an
+		 * its HEADERS arrive.  That must not reach the user as an
 		 * HTTP_WRITEABLE with user NULL.
 		 */
 		if (lwsi_role_server(w) && lwsi_role_h2(w) &&
@@ -2100,6 +2133,10 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 			return -1;
 		return 0;
 	}
+
+	/* the pipe choked before all that the credit is for had their turn */
+	if (lws_h2_credit_waiter(wsi))
+		return lws_io_want_write(wsi) ? -1 : 0;
 
 	/*
 	 * Nothing wanting a turn needs no answer: the dispatcher's one-shot

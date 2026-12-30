@@ -81,6 +81,18 @@ struct lws_muxable {
 	lws_dll2_t		 *pollout_last_new;
 
 	/*
+	 * h2: those of the children that wait for tx credit of the connection,
+	 * the longest waiting first.  The peer gives a little more of it again
+	 * and again, which only does for the first few: so they are not all
+	 * asked to write then, but have their turn from here as long as it
+	 * lasts.  Only lws_h2_tx_cr_get() adds to it, and as long as there are
+	 * any, gives credit to none but credit_turn, whose turn it is.
+	 */
+	lws_dll2_owner_t	 credit_wait_owner;
+	lws_dll2_t		 credit_wait_list;
+	struct lws		 *credit_turn;
+
+	/*
 	 * Q-8: was unsigned int.  H2 stream IDs are 32-bit, but QUIC stream IDs
 	 * are 62-bit; a 32-bit field silently truncated them, so streams with
 	 * ids >= 2^32 were mis-looked-up and got frames emitted with the wrong

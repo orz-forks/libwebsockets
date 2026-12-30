@@ -2401,6 +2401,9 @@ void lws_wsi_mux_child_remove(struct lws *wsi) {
 	lws_wsi_mux_child_not_new(wsi);
 	lws_dll2_remove(&wsi->mux.sibling_list);
 	lws_dll2_remove(&wsi->mux.pollout_list);
+	lws_dll2_remove(&wsi->mux.credit_wait_list);
+	if (wsi->mux.parent_wsi && wsi->mux.parent_wsi->mux.credit_turn == wsi)
+		wsi->mux.parent_wsi->mux.credit_turn = NULL;
 	wsi->mux.parent_wsi = NULL;
 }
 

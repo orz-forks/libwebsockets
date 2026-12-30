@@ -3733,6 +3733,8 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 			    !memcmp(h2n->ping_payload, h2_run_ping,
 				    sizeof(h2_run_ping))) {
 				h2n->run_ping_acked = 1;
+				/* the whole time from now, if it already ran */
+				lws_sul_cancel(&h2n->sul_run);
 				lws_h2_client_run_changed(wsi);
 			}
 #endif

@@ -1099,7 +1099,8 @@ cdone:
  * The jar is rewritten and scanned synchronously on the event loop, so it is
  * bounded: a host keeps at most 50 cookies and the jar at most its max_items
  * lines, the oldest going first.  And the event loop never waits for the jar
- * lock: if another process holds it, the operation just fails.
+ * lock: if another process holds it, a change just fails, and reading does not
+ * need it.
  */
 
 static int
@@ -1182,15 +1183,26 @@ test_nsc_limits(void)
 
 	nsc_pair_destroy(&nsc, &l1);
 
-	/* somebody else holds the jar lock: fail, don't wait */
+	/*
+	 * Somebody else holds the jar lock: fail to change it, don't wait.
+	 * What is in the jar can be read all the same.
+	 */
 
-	if (lws_plat_write_file("./cookies-busy.txt.LCK", "x", 1) ||
-	    nsc_pair_create("./cookies-busy.txt", 0, 0, &nsc, &l1))
+	if (nsc_pair_create("./cookies-busy.txt", 1, 0, &nsc, &l1) ||
+	    nsc_jar_write(l1, "host.com", "before") ||
+	    lws_plat_write_file("./cookies-busy.txt.LCK", "x", 1))
 		goto cdone;
 
 	t = lws_now_usecs();
 	n = nsc_jar_write(l1, "host.com", "busy");
 	t = lws_now_usecs() - t;
+
+	if (!nsc_jar_has(nsc, "host.com", "before") ||
+	    nsc_jar_has(nsc, "host.com", "busy")) {
+		lwsl_err("%s: can't read the locked jar\n", __func__);
+		remove("./cookies-busy.txt.LCK");
+		goto cdone;
+	}
 
 	if (remove("./cookies-busy.txt.LCK")) {
 		lwsl_err("%s: unable to remove our lock file\n", __func__);

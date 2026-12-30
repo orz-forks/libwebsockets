@@ -38,7 +38,8 @@
  * we always get the latest version.
  *
  * When updating the file ourselves, we use a lockfile to ensure our process
- * has exclusive access.
+ * has exclusive access.  Reading needs no lock: an update replaces the file in
+ * one step by a complete new one, and who has the old one open keeps that.
  *
  *
  * Tag Matching rules
@@ -112,6 +113,12 @@ enum {
 #define NSC_LOCK_STALE_SECS		30
 
 /*
+ * How often to try again to open the jar on windows.  That takes a few ms if it
+ * never works, and the event loop waits for it.
+ */
+#define NSC_OPEN_RETRIES		200
+
+/*
  * The jar path plus ".LCK" or ".tmp" has to fit in this.  create() refuses a
  * jar path that does not, since a truncated sibling path could be the jar
  * itself, or some other file, that we would then lock, rewrite or unlink.
@@ -143,8 +150,57 @@ static void
 expiry_cb(lws_sorted_usec_list_t *sul);
 
 /*
+ * Open the jar to read it.  This needs no lock, see nsc_replace(): whatever we
+ * open is complete, and stays as it is until we close it.
+ */
+
+static int
+nsc_backing_open(lws_cache_nscookiejar_t *cache, const char *par)
+{
+	const char *jar = cache->cache.info.u.nscookiejar.filepath;
+	int fd = open(jar, LWS_O_RDONLY);
+
+#if defined(WIN32)
+	int n;
+
+	/*
+	 * This fails for the moment in which another process replaces the jar.
+	 * It would not if we let others delete the jar while we have it open
+	 * (FILE_SHARE_DELETE).  But older versions of lws do delete it before
+	 * their rename, that then fails until we close it: all would be lost.
+	 */
+	for (n = 0; fd < 0 && errno == EACCES && n < NSC_OPEN_RETRIES; n++) {
+		Sleep(0);
+		fd = open(jar, LWS_O_RDONLY);
+	}
+#endif
+
+	if (fd < 0)
+		lwsl_info("%s: %s: unable to open %s\n", __func__, par, jar);
+
+	return fd;
+}
+
+/*
+ * Put the file at from in the place of the jar, in one step.  Others read the
+ * jar at any time: they find either the old one or the new one, and who has the
+ * old one open keeps that.  If it fails, the jar is as it was.  On windows it
+ * does while somebody reads the jar, as if they had it locked.
+ */
+
+static int
+nsc_replace(const char *from, const char *jar)
+{
+#if defined(WIN32)
+	return MoveFileExA(from, jar, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+#else
+	return rename(from, jar);
+#endif
+}
+
+/*
  * We are on the event loop, so we never wait for another process to finish
- * with the jar: if it has the lock, this operation fails like any other jar
+ * changing the jar: if it has the lock, our change fails like any other jar
  * error would (the caller still has L1, and the expiry sweep comes again).
  */
 
@@ -245,9 +301,7 @@ nsc_backing_close_unlock(lws_cache_nscookiejar_t *cache, int fd)
  * error fails the walk.
  *
  * We cannot hold the file open inbetweentimes, since other processes may
- * regenerate it, so we need to bind to a new inode.  We open it with an
- * exclusive flock() so other processes can't replace conflicting changes
- * while we also write changes, without having to wait and see our changes.
+ * regenerate it, so we need to bind to a new inode.
  */
 
 static int
@@ -627,7 +681,7 @@ lws_cache_nscookiejar_lookup(struct lws_cache_ttl_lru *_c,
 	if (nsc_in_memory(cache))
 		return 0; /* the caller adds what L1 has */
 
-	fd = nsc_backing_open_lock(cache, LWS_O_RDONLY, __func__);
+	fd = nsc_backing_open(cache, __func__);
 	if (fd < 0)
 		return 1;
 
@@ -642,7 +696,7 @@ lws_cache_nscookiejar_lookup(struct lws_cache_ttl_lru *_c,
 		 * invalid and returning fail.  Caller will clean
 		 * results_owner on fail.
 		 */
-	nsc_backing_close_unlock(cache, fd);
+	close(fd);
 
 	return ret == NIR_FINISH_ERROR;
 }
@@ -656,12 +710,12 @@ lws_cache_nscookiejar_lookup(struct lws_cache_ttl_lru *_c,
  * delete expired entries.
  *
  * Although we can rely on the lws thread to be doing this, multiple processes
- * may be using the cookie jar and can tread on each other.  So we use flock()
- * (linux only) to get exclusive access while we are processing this.
+ * may be using the cookie jar and can tread on each other.  So we use a lock
+ * file to be the only one that changes it while we are processing this.
  *
  * We leave the existing file alone and generate a new one alongside it, with a
- * fixed name.tmp format so it can't leak, if that went OK then we unlink the
- * old and rename the new.
+ * fixed name.tmp format so it can't leak, if that went OK then the new one
+ * replaces the old, see nsc_replace().
  */
 
 struct nsc_regen_ctx {
@@ -847,21 +901,20 @@ nsc_regen(lws_cache_nscookiejar_t *cache, const char *specific_key_delete,
 
 #if defined(WIN32)
 	/*
-	 * On Windows, unlink / rename fail while fd holds the original
-	 * file open for reading.  Close it first so the replace can
-	 * succeed.  nsc_backing_close_unlock() checks fd >= 0, so
-	 * setting it to -1 makes the later close a safe no-op.
+	 * On Windows, the replace fails while fd holds the original file open
+	 * for reading.  Close it first so it can succeed.
+	 * nsc_backing_close_unlock() checks fd >= 0, so setting it to -1 makes
+	 * the later close a safe no-op.
 	 */
 	close(fd);
 	fd = -1;
 #endif
 
-	if (unlink(cache->cache.info.u.nscookiejar.filepath) == -1)
-		lwsl_info("%s: unlink %s failed\n", __func__,
+	if (nsc_replace(filepath, cache->cache.info.u.nscookiejar.filepath)) {
+		lwsl_info("%s: unable to replace %s\n", __func__,
 			  cache->cache.info.u.nscookiejar.filepath);
-	if (rename(filepath, cache->cache.info.u.nscookiejar.filepath) == -1)
-		lwsl_info("%s: rename %s failed\n", __func__,
-			  cache->cache.info.u.nscookiejar.filepath);
+		goto bail;
+	}
 
 	if (cache->earliest_expiry)
 		lws_cache_schedule(&cache->cache, expiry_cb,
@@ -1106,7 +1159,7 @@ lws_cache_nscookiejar_get(struct lws_cache_ttl_lru *_c,
 	if (nsc_in_memory(cache))
 		return 1;
 
-	fd = nsc_backing_open_lock(cache, LWS_O_RDONLY, __func__);
+	fd = nsc_backing_open(cache, __func__);
 	if (fd < 0)
 		return 1;
 
@@ -1123,7 +1176,7 @@ lws_cache_nscookiejar_get(struct lws_cache_ttl_lru *_c,
 
 	ret = nscookiejar_iterate(cache, fd, nsc_get_cb, &ctx);
 
-	nsc_backing_close_unlock(cache, fd);
+	close(fd);
 
 	return ret != NIR_FINISH_OK;
 }
@@ -1217,7 +1270,7 @@ lws_cache_nscookiejar_debug_dump(struct lws_cache_ttl_lru *_c)
 	if (nsc_in_memory(cache))
 		return;
 
-	fd = nsc_backing_open_lock(cache, LWS_O_RDONLY, __func__);
+	fd = nsc_backing_open(cache, __func__);
 	if (fd < 0)
 		return;
 
@@ -1225,7 +1278,7 @@ lws_cache_nscookiejar_debug_dump(struct lws_cache_ttl_lru *_c)
 
 	nscookiejar_iterate(cache, fd, nsc_dump_cb, NULL);
 
-	nsc_backing_close_unlock(cache, fd);
+	close(fd);
 }
 #endif
 

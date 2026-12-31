@@ -365,15 +365,23 @@ lws_plat_delete_socket_from_fds(struct lws_context *context,
 int
 lws_plat_check_connection_error(struct lws *wsi)
 {
-	int optVal;
-	int optLen = sizeof(int);
+	struct timeval tv = { 0, 0 };
+	fd_set except_set;
 
-	if (getsockopt(wsi->io->desc.sockfd, SOL_SOCKET, SO_ERROR,
-			   (char*)&optVal, &optLen) != SOCKET_ERROR && optVal &&
-		optVal != LWS_EALREADY && optVal != LWS_EINPROGRESS &&
-		optVal != LWS_EWOULDBLOCK && optVal != WSAEINVAL) {
-		   lwsl_debug("Connect failed SO_ERROR=%d\n", optVal);
-		   return 1;
+	/*
+	 * Don't ask for SO_ERROR here: if the connect is over by now, as one
+	 * to this same machine or to an address without a route is, winsock
+	 * keeps us until the next tick of the system clock, up to 16ms, to
+	 * answer it.  select() knows at once.
+	 */
+
+	FD_ZERO(&except_set);
+	FD_SET(wsi->io->desc.sockfd, &except_set);
+
+	if (select((int)wsi->io->desc.sockfd + 1, NULL, NULL, &except_set,
+		   &tv) > 0) {
+		lwsl_debug("Connect failed\n");
+		return 1;
 	}
 
 	return 0;

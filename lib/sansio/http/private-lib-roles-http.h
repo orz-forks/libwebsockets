@@ -1028,6 +1028,8 @@ lws_http_date_render_from_unix(char *buf, size_t len, const time_t *t);
  */
 #if defined(LWS_WITH_SERVER)
 void
+lws_http_response_watchdog(struct lws *wsi);
+void
 lws_http_response_started(struct lws *wsi);
 void
 lws_http_response_progress(struct lws *wsi);

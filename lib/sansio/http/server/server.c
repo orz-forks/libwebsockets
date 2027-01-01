@@ -4856,7 +4856,7 @@ bail_nuke_ah:
 }
 #endif
 
-static void
+void
 lws_http_response_watchdog(struct lws *wsi)
 {
 	unsigned int secs = wsi->a.vhost ?

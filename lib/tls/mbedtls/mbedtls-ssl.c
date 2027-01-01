@@ -69,6 +69,8 @@ lws_ssl_capable_read(struct lws *wsi, unsigned char *buf, size_t len)
 	lwsl_debug("%s: %s: mbedtls_ssl_read says %d\n", __func__, lws_wsi_tag(wsi), n);
 	/* manpage: returning 0 means connection shut down */
 	if (!n || n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+		/* 0 is a FIN without a close_notify */
+		wsi->io->peer_ended = 1;
 		lwsi_set_skt_unusable(wsi, 1);
 		lws_wsi_close_cause_set(wsi, "peer closed tls", 0);
 

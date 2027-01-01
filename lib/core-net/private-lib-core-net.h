@@ -1213,6 +1213,7 @@ struct lws_io_adjunct {
 	unsigned int			do_bind:1;
 	unsigned int			random_port:1; /* LWS_CAUDP_RANDOM_PORT */
 	unsigned int			unix_skt:1;
+	unsigned int			peer_ended:1; /* its FIN, or the end of its tls */
 #ifdef _WIN32
 	unsigned int			sock_send_blocking:1;
 #endif

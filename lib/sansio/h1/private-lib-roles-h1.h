@@ -27,3 +27,9 @@
  */
 extern const struct lws_role_ops role_ops_h1;
 #define lwsi_role_h1(wsi) (wsi->role_ops == &role_ops_h1)
+
+#if defined(LWS_WITH_SERVER)
+/* the peer ended its side: is there an answer on its way to it? */
+int
+lws_h1_answer_goes_on(struct lws *wsi);
+#endif

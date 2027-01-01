@@ -652,6 +652,31 @@ bail:
 
 	return -1;
 }
+
+#if defined(LWS_WITH_SERVER)
+/*
+ * The peer of a connection ended its side: is there an answer on its way to it?
+ * Only the app can tell.  The peer may also have gone, which looks the same.  As
+ * nothing is read any more, not every platform tells us of its reset while the
+ * socket has no room, so the answer is under the watchdog from here, also one
+ * that was exempt from it (lws_http_mark_sse()).
+ */
+int
+lws_h1_answer_goes_on(struct lws *wsi)
+{
+	if (!lwsi_role_h1(wsi) || !lwsi_role_server(wsi) ||
+	    (lwsi_state(wsi) != LRS_DOING_TRANSACTION &&
+	     lwsi_state(wsi) != LRS_BODY) ||
+	    wsi->a.protocol->callback(wsi, LWS_CALLBACK_HTTP_PEER_ENDED,
+				      wsi->user_space, NULL, 0) <= 0)
+		return 0;
+
+	lws_http_response_watchdog(wsi);
+
+	return 1;
+}
+#endif
+
 #if defined(LWS_WITH_SERVER) || defined(LWS_WITH_CLIENT)
 /*
  * sansIO rx for an h1 connection.  buf/len is what the transport delivered,

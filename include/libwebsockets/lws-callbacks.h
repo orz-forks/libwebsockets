@@ -1122,6 +1122,20 @@ enum lws_callback_reasons {
 	 * does not come if the socket is closed at once, eg, because the
 	 * connection was lost.  The return value is ignored. */
 
+	LWS_CALLBACK_HTTP_PEER_ENDED					= 225,
+	/**< The peer of an HTTP/1 server connection has ended its side (its FIN,
+	 * or with mbedtls, the end of its tls session) while you deal with a
+	 * request of its.  It may still read, as "nc -N" does, or it may have
+	 * gone: there is no telling which.  Return 0, as for any callback you
+	 * don't handle, and the connection closes now, whatever is still to be
+	 * sent.  Return 1 to go on with your answer: the connection closes when
+	 * you complete the transaction, when a write fails because the peer has
+	 * gone, or when nothing could be sent for the vhost's
+	 * .http_response_stall_secs, also after lws_http_mark_sse(), which you
+	 * must not call from here on.  If LWS_CALLBACK_HTTP_BODY_COMPLETION did
+	 * not come yet, it won't any more.  This may come more than once for a
+	 * request. */
+
 	/****** add new things just above ---^ ******/
 
 	LWS_CALLBACK_USER = 1000,

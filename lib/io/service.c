@@ -686,6 +686,34 @@ rx_pump_peer_closed(struct lws *wsi, int *nothing)
 	return hr;
 }
 
+#if defined(LWS_ROLE_H1) && defined(LWS_WITH_SERVER)
+/*
+ * The peer ended its side, but it may still read.  If an answer goes on to it,
+ * only our reading stops.  mbedtls-ssl.c has marked the socket as unusable, as
+ * it is for the close that follows otherwise.
+ */
+static int
+rx_pump_answer_goes_on(struct lws *wsi)
+{
+	int unusable = lwsi_skt_unusable(wsi);
+
+	if (!wsi->io->peer_ended)
+		return 0;
+
+	lwsi_set_skt_unusable(wsi, 0);
+	if (lws_h1_answer_goes_on(wsi) &&
+	    !lws_change_pollfd(wsi, LWS_POLLIN, 0)) {
+		/* the connection is not kept for another request */
+		wsi->seen_zero_length_recv = 1;
+
+		return 1;
+	}
+	lwsi_set_skt_unusable(wsi, unusable);
+
+	return 0;
+}
+#endif
+
 lws_handling_result_t
 lws_rx_pump(struct lws_context_per_thread *pt, struct lws *wsi,
 	    struct lws_pollfd *pollfd, int flags, size_t max, int *nothing,
@@ -757,6 +785,13 @@ lws_rx_pump(struct lws_context_per_thread *pt, struct lws *wsi,
 	case LWS_SSL_CAPABLE_ERROR:
 	case LWS_SSL_CAPABLE_MORE_SERVICE_READ:
 	case LWS_SSL_CAPABLE_MORE_SERVICE_WRITE:
+#if defined(LWS_ROLE_H1) && defined(LWS_WITH_SERVER)
+		if (rx_pump_answer_goes_on(wsi)) {
+			*nothing = 1;
+
+			return LWS_HPI_RET_HANDLED;
+		}
+#endif
 		/*
 		 * A hangup the poll reported is trusted over the read's own
 		 * account of the socket: not every platform and tls library

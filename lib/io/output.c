@@ -562,9 +562,10 @@ do_err:
 #endif
 
 	lwsl_wsi_info(wsi, "error on reading from skt : %d, errno %d", n, en);
-	if (!n)
+	if (!n) {
 		lws_wsi_close_cause_set(wsi, "peer closed", 0);
-	else
+		wsi->io->peer_ended = 1;
+	} else
 		lws_wsi_close_cause_set(wsi, en ? "rx failed, errno" :
 						   "rx failed", en);
 

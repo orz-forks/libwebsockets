@@ -1136,6 +1136,15 @@ enum lws_callback_reasons {
 	 * not come yet, it won't any more.  This may come more than once for a
 	 * request. */
 
+	LWS_CALLBACK_CLIENT_HANDSHAKE_HEADER_LEN			= 226,
+	/**< The head of a client's request is about to be composed.  Return at
+	 * most how many bytes you will add to it from
+	 * LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER, which comes next, and
+	 * there will be room for them: for each header, its name and value
+	 * and 8 bytes more.  0 leaves the choice to lws: what is left of
+	 * .pt_serv_buf_size, or for h2 and h3 of half of it.  Room for the
+	 * cookies of the jar is made in any case. */
+
 	/****** add new things just above ---^ ******/
 
 	LWS_CALLBACK_USER = 1000,

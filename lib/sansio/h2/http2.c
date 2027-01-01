@@ -4785,6 +4785,9 @@ fail:
 static int
 lws_h2_client_handshake_composed(struct lws *wsi, uint8_t *buf, size_t size)
 {
+#if defined(LWS_WITH_CACHE_NSCOOKIEJAR)
+	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
+#endif
 	uint8_t *start, *p, *p1, *end;
 	char *meth = lws_hdr_simple_ptr(wsi, _WSI_TOKEN_CLIENT_METHOD),
 	     *uri = lws_hdr_simple_ptr(wsi, _WSI_TOKEN_CLIENT_URI), v6[64];
@@ -5019,8 +5022,10 @@ lws_h2_client_handshake_composed(struct lws *wsi, uint8_t *buf, size_t size)
 	/* give userland a chance to append, eg, cookies */
 
 #if defined(LWS_WITH_CACHE_NSCOOKIEJAR) && defined(LWS_WITH_CLIENT)
-	if ((wsi->flags & LCCSCF_CACHE_COOKIES) &&
-	    lws_cookie_send_cookies(wsi, (char **)&p, (char *)end)) {
+	if (pt->head_cookies && lws_add_http_header_by_token(wsi,
+				WSI_TOKEN_HTTP_COOKIE,
+				(unsigned char *)pt->head_cookies,
+				pt->head_cookies_len, &p, end)) {
 		lwsl_wsi_err(wsi, "cookie jar attach failed");
 		goto fail_length;
 	}
@@ -5185,7 +5190,7 @@ lws_h2_client_handshake(struct lws *wsi)
 	int r, sb = LWS_REGION_NOT_TRACKED;
 	uint8_t *buf = pt->compose_buf;
 
-	if (lws_client_long_head_alloc(wsi, &buf, &size))
+	if (lws_client_head_begin(wsi, &buf, &size, 0))
 		return -1;
 	if (!pt->long_head)
 		sb = lws_servbuf_claim(pt, buf + LWS_PRE, size - LWS_PRE,
@@ -5194,7 +5199,7 @@ lws_h2_client_handshake(struct lws *wsi)
 	r = lws_h2_client_handshake_composed(wsi, buf, size);
 
 	lws_servbuf_release(pt, sb);
-	lws_free_set_NULL(pt->long_head);
+	lws_client_head_end(wsi);
 
 	return r;
 }

@@ -1704,19 +1704,56 @@ lws_client_long_path(struct lws *wsi)
 }
 
 int
-lws_client_long_head_alloc(struct lws *wsi, uint8_t **buf, size_t *size)
+lws_client_head_begin(struct lws *wsi, uint8_t **buf, size_t *size, size_t held)
 {
 	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
-	size_t len = lws_client_long_path(wsi);
+	size_t len = held;
+	int n;
 
-	if (!len)
+	if (!held) {
+		len = lws_client_long_path(wsi);
+
+#if defined(LWS_WITH_CACHE_NSCOOKIEJAR)
+		if (wsi->flags & LCCSCF_CACHE_COOKIES) {
+			n = lws_cookie_get_cookies(wsi, &pt->head_cookies);
+			if (n < 0) {
+				lwsl_wsi_err(wsi, "cookie jar attach failed");
+				return -1;
+			}
+			pt->head_cookies_len = n;
+			len += (size_t)n;
+		}
+#endif
+
+		n = wsi->a.protocol->callback(wsi,
+				LWS_CALLBACK_CLIENT_HANDSHAKE_HEADER_LEN,
+				wsi->user_space, NULL, 0);
+		if (n > 0)
+			len += (size_t)n;
+	}
+
+	/* the rest of the head has always had to do with what this leaves it */
+	if (len <= LWS_CLIENT_LONG_PATH)
 		return 0;
 
 	*size += len;
 	*buf = pt->long_head = lws_malloc(*size, __func__);
 	pt->long_head_size = *size;
+	if (!*buf) {
+		lws_client_head_end(wsi);
+		return -1;
+	}
 
-	return !*buf;
+	return 0;
+}
+
+void
+lws_client_head_end(struct lws *wsi)
+{
+	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
+
+	lws_free_set_NULL(pt->long_head);
+	lws_free_set_NULL(pt->head_cookies);
 }
 
 /*

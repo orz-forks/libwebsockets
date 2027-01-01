@@ -753,7 +753,7 @@ lws_h1_client_issue_handshake(struct lws *wsi)
 	uint8_t *sb = pt->compose_buf;
 	char *p;
 
-	if (lws_client_long_head_alloc(wsi, &sb, &size))
+	if (lws_client_head_begin(wsi, &sb, &size, 0))
 		return -1;
 	if (!pt->long_head)
 		sbc = lws_servbuf_claim(pt, sb, size, "h1 client handshake");
@@ -761,7 +761,7 @@ lws_h1_client_issue_handshake(struct lws *wsi)
 	p = lws_generate_client_handshake(wsi, (char *)sb, size);
 	if (p == NULL) {
 		lws_servbuf_release(pt, sbc);
-		lws_free_set_NULL(pt->long_head);
+		lws_client_head_end(wsi);
 		lwsl_err("Failed to generate handshake for client\n");
 
 		return -1;
@@ -775,7 +775,7 @@ lws_h1_client_issue_handshake(struct lws *wsi)
 	/* IO keeps what a short write leaves, and sends it first */
 	n = lws_io_tx_push(wsi, sb, lws_ptr_diff_size_t(p, sb));
 	lws_servbuf_release(pt, sbc);
-	lws_free_set_NULL(pt->long_head);
+	lws_client_head_end(wsi);
 	if (n < 0) {
 		lwsl_debug("ERROR writing to client socket\n");
 
@@ -3019,6 +3019,9 @@ lws_h1_client_head_frames_body(const char *head, const char *end)
 char *
 lws_generate_client_handshake(struct lws *wsi, char *pkt, size_t pkt_len)
 {
+#if defined(LWS_WITH_CACHE_NSCOOKIEJAR)
+	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
+#endif
 	const char *meth, *pp = lws_hdr_simple_ptr(wsi,
 				_WSI_TOKEN_CLIENT_SENT_PROTOCOLS), *path;
 	char *p = pkt, *p1, *end = p + pkt_len;
@@ -3169,8 +3172,11 @@ lws_generate_client_handshake(struct lws *wsi, char *pkt, size_t pkt_len)
 	/* give userland a chance to append, eg, cookies */
 
 #if defined(LWS_WITH_CACHE_NSCOOKIEJAR) && defined(LWS_WITH_CLIENT)
-	if ((wsi->flags & LCCSCF_CACHE_COOKIES) &&
-	    lws_cookie_send_cookies(wsi, &p, end)) {
+	if (pt->head_cookies && lws_add_http_header_by_token(wsi,
+				WSI_TOKEN_HTTP_COOKIE,
+				(unsigned char *)pt->head_cookies,
+				pt->head_cookies_len, (unsigned char **)&p,
+				(unsigned char *)end)) {
 		/* better no request than one carrying scratch as cookies */
 		lwsl_wsi_err(wsi, "cookie jar attach failed");
 

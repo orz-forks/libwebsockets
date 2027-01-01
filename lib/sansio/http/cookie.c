@@ -1332,56 +1332,33 @@ parse_av:
 }
 
 int
-lws_cookie_send_cookies(struct lws *wsi, char **pp, char *end)
+lws_cookie_get_cookies(struct lws *wsi, char **cookies)
 {
 	char *buf = NULL, *nbuf;
 	int size = 0, n;
-
-	if (!wsi || !pp || !(*pp) || !end)
-		return -1;
 
 	/*
 	 * Each pass walks the jar again, and may find other cookies than the
 	 * one before.  Fewer, eg, when one with a short Max-Age expired since:
 	 * what the last pass wrote is what we send.  Or more, when another
 	 * process had the jar locked as an earlier pass came to a cookie, which
-	 * it then left out: so go again with the room this one asked for.  The
-	 * room only grows, and never past what is left for the headers.
+	 * it then left out: so go again with the room this one asked for.
 	 */
 	while ((n = lws_cookie_attach_cookies(wsi, buf,
 					buf ? buf + size : NULL)) > size) {
-		if (n > lws_ptr_diff(end, *pp)) {
-			lwsl_err("%s: no room for the cookies\n", __func__);
-			goto bail;
-		}
-
 		nbuf = lws_realloc(buf, (size_t)n, __func__);
-		if (!nbuf)
-			goto bail;
+		if (!nbuf) {
+			n = -1;
+			break;
+		}
 		buf = nbuf;
 		size = n;
 	}
 
-	if (n < 0) {
-		lwsl_err("%s: failed to get cookies\n", __func__);
-		goto bail;
-	}
+	if (n <= 0)
+		lws_free_set_NULL(buf);
 
-	if (n && lws_add_http_header_by_token(wsi, WSI_TOKEN_HTTP_COOKIE,
-					      (unsigned char *)buf, n,
-					      (unsigned char **)pp,
-					      (unsigned char *)end))
-		goto bail;
+	*cookies = buf;
 
-	lws_free(buf);
-
-	/* the header carries the cookie values: log only its length */
-	lwsl_cookie("%s: attached Cookie:, len %d\n", __func__, n);
-
-	return 0;
-
-bail:
-	lws_free(buf);
-
-	return -1;
+	return n;
 }

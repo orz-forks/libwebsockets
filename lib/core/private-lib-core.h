@@ -1140,8 +1140,10 @@ lws_vhost_destroy1(struct lws_vhost *vh);
 int
 lws_parse_set_cookie(struct lws *wsi);
 
+/* the value of the Cookie header for the wsi's request, allocated, or NULL if
+ * there is none.  Returns its length, or -1 */
 int
-lws_cookie_send_cookies(struct lws *wsi, char **pp, char *end);
+lws_cookie_get_cookies(struct lws *wsi, char **cookies);
 #endif
 
 #if defined(LWS_PLAT_FREERTOS)

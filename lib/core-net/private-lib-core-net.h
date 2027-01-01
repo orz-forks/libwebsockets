@@ -596,10 +596,13 @@ struct lws_context_per_thread {
 	 * reads and the tx pulls keep serv_buf.
 	 */
 	unsigned char *compose_buf;
-	/* while a client request with a long path is composed, the buffer for
-	 * that, see lws_client_long_head_alloc() */
+	/* while the head of a client request is composed, see
+	 * lws_client_head_begin(): the buffer for a long one, else NULL, and
+	 * the cookies of the jar for it, or NULL */
 	uint8_t *long_head;
 	size_t long_head_size;
+	char *head_cookies;
+	int head_cookies_len;
 #if defined(LWS_WITH_SERVBUF_CHECK)
 	/*
 	 * Who holds which range of serv_buf and compose_buf (one region over
@@ -2297,12 +2300,17 @@ lws_client_stash_to_headers(struct lws *wsi);
 size_t
 lws_client_long_path(struct lws *wsi);
 /*
- * Allocates pt->long_head if the wsi's request path is a long one: *buf is set
- * to it, and *size, what the composer uses of compose_buf, grows by the path.
- * Free it with lws_free_set_NULL() once the head is sent.
+ * Makes room for the head of the wsi's request.  *buf and *size are what the
+ * composer uses of compose_buf.  If the path, the cookies of the jar and what
+ * the app adds may not fit there, *buf is set to pt->long_head, allocated for
+ * them, and *size grows by them.  held: the length of a head that is composed
+ * already and only has to be copied, or 0.  Returns nonzero if it failed, else
+ * lws_client_head_end() must be called once the head is sent.
  */
 int LWS_WARN_UNUSED_RESULT
-lws_client_long_head_alloc(struct lws *wsi, uint8_t **buf, size_t *size);
+lws_client_head_begin(struct lws *wsi, uint8_t **buf, size_t *size, size_t held);
+void
+lws_client_head_end(struct lws *wsi);
 #endif
 
 int LWS_WARN_UNUSED_RESULT

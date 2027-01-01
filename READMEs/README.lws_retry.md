@@ -76,12 +76,12 @@ last.  The PING is sent all the same.
 
 What was sent before the PING may also be in the kernel altogether, with nothing
 left for lws to wait for. Where the system tells how much the peer has acknowledged
-(linux, macos, and windows 10 1703 or later, with tls only for mbedtls), lws looks
-every second while there is something on its way. If some of it is ahead of the
-PING, the hangup time counts from when the peer took something last, too.
-`lws_ws_close_wait()` does the same for the answer to a CLOSE. A peer that was slow
-to take it may still have to read what its own system holds, so it also gets three
-times as long as it has been behind, but no more than two minutes.
+(linux and macos, with tls only for mbedtls), lws looks every second while there is
+something on its way. If some of it is ahead of the PING, the hangup time counts
+from when the peer took something last, too. `lws_ws_close_wait()` does the same for
+the answer to a CLOSE. A peer that was slow to take it may still have to read what
+its own system holds, so it also gets three times as long as it has been behind, but
+no more than two minutes.
 
 ## Defaults
 

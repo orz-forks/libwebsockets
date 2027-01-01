@@ -166,8 +166,8 @@ enum lws_ws_close_wait_flags {
  * it may still have to read what its own system holds: with
  * LWS_WS_CLOSE_WAIT_TX, it gets three times as long as it has been behind for
  * that, but no more than two minutes.  How much the peer has taken is only known
- * on linux, macos, and windows 10 1703 or later, with tls only for mbedtls, and
- * not for a connection over h2 or h3.
+ * on linux and macos, with tls only for mbedtls, and not for a connection over h2
+ * or h3.
  *
  * A close that lws starts by itself, eg, since the peer broke the protocol, is
  * never put off like this, unless you called this before.

@@ -235,7 +235,6 @@ lws_ws_tx_look(struct lws *wsi, uint64_t *sent)
 	if (lws_io_tx_acked(wsi, sent, &acked))
 		return -1;
 
-	/* on Windows a retransmission may make it less for a time */
 	if (acked > ws->tx_acked) {
 		took = ws->tx_acked < ws->tx_ahead;
 		ws->tx_acked = acked;

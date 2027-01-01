@@ -105,7 +105,7 @@ _lws_ws_client_rx_payload_passthrough(struct lws *wsi, const uint8_t *buf,
 			if (lws_check_utf8(&wsi->ws->utf8,
 					   pmdrx.eb_out.token,
 					   (unsigned int)pmdrx.eb_out.len)) {
-				lws_close_reason(wsi,
+				lws_ws_fail(wsi,
 					LWS_CLOSE_STATUS_INVALID_PAYLOAD,
 					(uint8_t *)"bad utf8", 8);
 				return LWS_HPI_RET_PLEASE_CLOSE_ME;
@@ -272,7 +272,7 @@ lws_ws_client_rx_parser_block(struct lws *wsi, const uint8_t **buf, size_t *len)
 			    !wsi->ws->rx_draining_ext &&
 #endif
 			    wsi->ws->utf8) {
-				lws_close_reason(wsi,
+				lws_ws_fail(wsi,
 					LWS_CLOSE_STATUS_INVALID_PAYLOAD,
 					(uint8_t *)"partial utf8", 12);
 
@@ -284,13 +284,28 @@ lws_ws_client_rx_parser_block(struct lws *wsi, const uint8_t **buf, size_t *len)
 	return LWS_HPI_RET_HANDLED;
 }
 
+static int
+lws_ws_close_status_valid(const uint8_t *pp, size_t len)
+{
+	unsigned int status;
+
+	if (len < 2)
+		return 0;
+
+	status = (unsigned int)((pp[0] << 8) | pp[1]);
+
+	return (status >= 1000 && status < 1015 &&
+		status != LWS_CLOSE_STATUS_RESERVED &&
+		status != LWS_CLOSE_STATUS_NO_STATUS &&
+		status != LWS_CLOSE_STATUS_ABNORMAL_CLOSE) ||
+	       (status >= 3000 && status < 5000);
+}
+
 lws_handling_result_t
 lws_ws_client_rx_sm(struct lws *wsi, unsigned char c)
 {
 	int callback_action = LWS_CALLBACK_CLIENT_RECEIVE;
 	struct lws_ext_pm_deflate_rx_ebufs pmdrx;
-	unsigned short close_code;
-	int bad_status = 0;
 	unsigned char *pp;
 	int handled, m, n;
 #if !defined(LWS_WITHOUT_EXTENSIONS)
@@ -358,7 +373,7 @@ lws_ws_client_rx_sm(struct lws *wsi, unsigned char c)
 			case LWSWSOPC_CONTINUATION:
 				if (!wsi->ws->continuation_possible) {
 					lwsl_wsi_info(wsi, "disordered continuation");
-					lws_close_reason(wsi,
+					lws_ws_fail(wsi,
 						LWS_CLOSE_STATUS_PROTOCOL_ERR,
 						(uint8_t *)"bad cont", 8);
 					return LWS_HPI_RET_PLEASE_CLOSE_ME;
@@ -386,7 +401,7 @@ lws_ws_client_rx_sm(struct lws *wsi, unsigned char c)
 				if (wsi->ws->allow_unknown_opcode)
 					break;
 				lwsl_wsi_info(wsi, "illegal opcode");
-				lws_close_reason(wsi,
+				lws_ws_fail(wsi,
 					LWS_CLOSE_STATUS_PROTOCOL_ERR,
 					(uint8_t *)"bad opc", 7);
 				return LWS_HPI_RET_PLEASE_CLOSE_ME;
@@ -397,7 +412,7 @@ lws_ws_client_rx_sm(struct lws *wsi, unsigned char c)
 			wsi->ws->rsv = (c & 0x70);
 			if (!lws_ws_rsv_valid(wsi)) {
 				lwsl_wsi_info(wsi, "illegal rsv bits set");
-				lws_close_reason(wsi,
+				lws_ws_fail(wsi,
 					LWS_CLOSE_STATUS_PROTOCOL_ERR,
 					(uint8_t *)"rsv bits", 8);
 				return LWS_HPI_RET_PLEASE_CLOSE_ME;
@@ -410,7 +425,7 @@ lws_ws_client_rx_sm(struct lws *wsi, unsigned char c)
 			    (wsi->ws->opcode == LWSWSOPC_TEXT_FRAME ||
 			     wsi->ws->opcode == LWSWSOPC_BINARY_FRAME)) {
 				lwsl_wsi_info(wsi, "hey you owed us a FIN");
-				lws_close_reason(wsi,
+				lws_ws_fail(wsi,
 					LWS_CLOSE_STATUS_PROTOCOL_ERR,
 					(uint8_t *)"bad fin", 7);
 				return LWS_HPI_RET_PLEASE_CLOSE_ME;
@@ -422,7 +437,7 @@ lws_ws_client_rx_sm(struct lws *wsi, unsigned char c)
 
 			if ((wsi->ws->opcode & 8) && !wsi->ws->final) {
 				lwsl_wsi_info(wsi, "control msg can't be fragmented");
-				lws_close_reason(wsi,
+				lws_ws_fail(wsi,
 					LWS_CLOSE_STATUS_PROTOCOL_ERR,
 					(uint8_t *)"frag ctl", 8);
 				return LWS_HPI_RET_PLEASE_CLOSE_ME;
@@ -507,8 +522,8 @@ lws_ws_client_rx_sm(struct lws *wsi, unsigned char c)
 	case LWS_RXPS_04_FRAME_HDR_LEN64_8:
 		if (c & 0x80) {
 			lwsl_wsi_warn(wsi, "b63 of length must be zero");
-			lws_close_reason(wsi, LWS_CLOSE_STATUS_PROTOCOL_ERR,
-					 (uint8_t *)"bad len", 7);
+			lws_ws_fail(wsi, LWS_CLOSE_STATUS_PROTOCOL_ERR,
+				    (uint8_t *)"bad len", 7);
 			return LWS_HPI_RET_PLEASE_CLOSE_ME;
 		}
 #if defined __LP64__
@@ -574,16 +589,16 @@ lws_ws_client_rx_sm(struct lws *wsi, unsigned char c)
 #if !defined __LP64__
 huge_frame:
 		lwsl_wsi_warn(wsi, "ws frame length exceeds size_t");
-		lws_close_reason(wsi, LWS_CLOSE_STATUS_MESSAGE_TOO_LARGE,
-				 (uint8_t *)"huge frame", 10);
+		lws_ws_fail(wsi, LWS_CLOSE_STATUS_MESSAGE_TOO_LARGE,
+			    (uint8_t *)"huge frame", 10);
 		return LWS_HPI_RET_PLEASE_CLOSE_ME;
 #endif
 	case LWS_RXPS_04_FRAME_HDR_LEN64_1:
 		wsi->ws->rx_packet_length |= (size_t)c;
 		if (wsi->ws->rx_packet_length > LWS_WS_MAX_RX_FRAME_LEN) {
 			lwsl_wsi_warn(wsi, "huge ws frame");
-			lws_close_reason(wsi, LWS_CLOSE_STATUS_MESSAGE_TOO_LARGE,
-					 (uint8_t *)"huge frame", 10);
+			lws_ws_fail(wsi, LWS_CLOSE_STATUS_MESSAGE_TOO_LARGE,
+				    (uint8_t *)"huge frame", 10);
 			return LWS_HPI_RET_PLEASE_CLOSE_ME;
 		}
 		if (wsi->ws->this_frame_masked)
@@ -696,9 +711,27 @@ spill:
 			if (lws_check_opt(wsi->a.context->options,
 					  LWS_SERVER_OPTION_VALIDATE_UTF8) &&
 			    wsi->ws->rx_ubuf_head > 2 &&
-			    lws_check_utf8(&wsi->ws->utf8, pp + 2,
-					   wsi->ws->rx_ubuf_head - 2))
+			    (lws_check_utf8(&wsi->ws->utf8, pp + 2,
+					    wsi->ws->rx_ubuf_head - 2) ||
+			     wsi->ws->utf8)) {
+				lws_ws_fail(wsi,
+					LWS_CLOSE_STATUS_INVALID_PAYLOAD,
+					(uint8_t *)"bad utf8", 8);
 				goto utf8_fail;
+			}
+
+			/*
+			 * a status is both of its bytes or none, and some may
+			 * not be in a Close (RFC 6455 5.5.1, 7.4), whoever
+			 * closes first
+			 */
+			if (wsi->ws->rx_ubuf_head &&
+			    !lws_ws_close_status_valid(pp,
+						       wsi->ws->rx_ubuf_head)) {
+				lws_ws_fail(wsi, LWS_CLOSE_STATUS_PROTOCOL_ERR,
+					    (uint8_t *)"bad status", 10);
+				return LWS_HPI_RET_PLEASE_CLOSE_ME;
+			}
 
 			/* is this an acknowledgment of our close? */
 			if (lwsi_close(wsi) == LCS_AWAITING_CLOSE_ACK) {
@@ -725,20 +758,7 @@ spill:
 
 			lwsl_wsi_parser(wsi, "client sees server close len = %d",
 						 (int)wsi->ws->rx_ubuf_head);
-			if (wsi->ws->rx_ubuf_head >= 2) {
-				close_code = (unsigned short)((pp[0] << 8) | pp[1]);
-				if (close_code < 1000 ||
-				    close_code == 1004 ||
-				    close_code == 1005 ||
-				    close_code == 1006 ||
-				    (close_code >= 1016 && close_code < 3000)
-				) {
-					pp[0] = (LWS_CLOSE_STATUS_PROTOCOL_ERR >> 8) & 0xff;
-					pp[1] = LWS_CLOSE_STATUS_PROTOCOL_ERR & 0xff;
-					bad_status = 1;
-				}
-			}
-			if (!bad_status && user_callback_handle_rxflow(
+			if (user_callback_handle_rxflow(
 					wsi->a.protocol->callback, wsi,
 					LWS_CALLBACK_WS_PEER_INITIATED_CLOSE,
 					wsi->user_space, pp,
@@ -906,7 +926,7 @@ drain_extension:
 				if (lws_check_utf8(&wsi->ws->utf8,
 						   pmdrx.eb_out.token,
 						   (unsigned int)pmdrx.eb_out.len)) {
-					lws_close_reason(wsi,
+					lws_ws_fail(wsi,
 						LWS_CLOSE_STATUS_INVALID_PAYLOAD,
 						(uint8_t *)"bad utf8", 8);
 					goto utf8_fail;
@@ -929,7 +949,7 @@ drain_extension:
 #endif
 				    ) {
 					lwsl_wsi_info(wsi, "FINAL utf8 error");
-					lws_close_reason(wsi,
+					lws_ws_fail(wsi,
 						LWS_CLOSE_STATUS_INVALID_PAYLOAD,
 						(uint8_t *)"partial utf8", 12);
 utf8_fail:
@@ -1021,13 +1041,13 @@ already_done:
 
 illegal_ctl_length:
 	lwsl_wsi_warn(wsi, "Control frame asking for extended length is illegal");
-	lws_close_reason(wsi, LWS_CLOSE_STATUS_PROTOCOL_ERR,
-			 (uint8_t *)"ctl len", 7);
+	lws_ws_fail(wsi, LWS_CLOSE_STATUS_PROTOCOL_ERR,
+		    (uint8_t *)"ctl len", 7);
 
 	return LWS_HPI_RET_PLEASE_CLOSE_ME;
 
 server_cannot_mask:
-	lws_close_reason(wsi,
+	lws_ws_fail(wsi,
 			LWS_CLOSE_STATUS_PROTOCOL_ERR,
 			(uint8_t *)"srv mask", 8);
 

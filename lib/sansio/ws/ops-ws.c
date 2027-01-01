@@ -1566,6 +1566,35 @@ lws_close_reason(struct lws *wsi, enum lws_close_status status,
 	wsi->ws->close_in_ping_buffer_len = (uint8_t)lws_ptr_diff(p, start);
 }
 
+void
+lws_ws_fail(struct lws *wsi, enum lws_close_status status,
+	    unsigned char *buf, size_t len)
+{
+	/* if it was closing already, that is not why it ends any more */
+	wsi->close_cause = NULL;
+	lws_close_reason(wsi, status, buf, len);
+
+	/*
+	 * one over h2 or h3 has no socket of its own to drop: it is told, and
+	 * has the usual time to answer
+	 */
+	if (wsi->mux_substream)
+		return;
+
+	/*
+	 * This is the last moment for it, so it does not wait for the
+	 * writeable.  What the socket does not take of it is lost, as is what
+	 * we still had to send.
+	 */
+	if (lwsi_close(wsi) != LCS_AWAITING_CLOSE_ACK &&
+	    !lws_has_buffered_out(wsi) &&
+	    lws_write(wsi, &wsi->ws->ping_payload_buf[LWS_PRE],
+		      wsi->ws->close_in_ping_buffer_len, LWS_WRITE_CLOSE) < 0)
+		lwsl_wsi_info(wsi, "no Close sent");
+
+	lwsi_set_skt_unusable(wsi, 1);
+}
+
 
 /*
  * sansIO rx for a ws connection: the h1 (ws) or h2 parser takes what it can,

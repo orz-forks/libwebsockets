@@ -483,7 +483,7 @@ close_matches(void *in, size_t len, int code, const char *reason)
 	if (legs[cur].default_reason == REASON_BAD_STATUS) {
 		/* only the answer comes, see leg_done_check() */
 		code = LWS_CLOSE_STATUS_PROTOCOL_ERR;
-		reason = "";
+		reason = legs[cur].server_initiates ? "bad status" : "";
 	}
 	if (legs[cur].default_reason == REASON_DEFAULT) {
 		code = LWS_CLOSE_STATUS_NORMAL;

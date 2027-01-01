@@ -125,6 +125,28 @@ lws_close_reason(struct lws *wsi, enum lws_close_status status,
 		 unsigned char *buf, size_t len);
 
 /**
+ * lws_ws_fail - Fail the connection over something the peer sent
+ *
+ * What RFC 6455 7.1.7 asks for when the peer breaks the protocol, or sends what
+ * you can't accept.  Call this from a callback for something it sent, then
+ * return nonzero from there.  The peer is sent a Close with the status and
+ * \p buf, if the socket takes that at once, and the connection is dropped
+ * without waiting for an answer.  What was still to be sent is lost.
+ *
+ * lws does this itself when a server breaks the protocol.  When a client does,
+ * lws sends it a Close and waits for the answer, as with lws_close_reason(); a
+ * connection over h2 or h3 is also closed like that, whichever end it is.
+ *
+ * \param wsi:	The websocket connection to fail
+ * \param status:	A valid close status from websocket standard
+ * \param buf:	NULL or buffer containing up to 124 bytes of auxiliary data
+ * \param len:	Length of data in \p buf to send
+ */
+LWS_VISIBLE LWS_EXTERN void
+lws_ws_fail(struct lws *wsi, enum lws_close_status status,
+	    unsigned char *buf, size_t len);
+
+/**
  * lws_ws_hold_close_answer - Finish sending before the peer's Close is answered
  *
  * lws answers a Close packet from the peer as soon as it can write, and no
@@ -169,7 +191,7 @@ enum lws_ws_close_wait_flags {
  * on linux and macos, with tls only for mbedtls, and not for a connection over h2
  * or h3.
  *
- * A close that lws starts by itself, eg, since the peer broke the protocol, is
+ * A close that lws starts by itself, eg, since a client broke the protocol, is
  * never put off like this, unless you called this before.
  *
  * \param wsi:	The websocket connection that you are about to close

@@ -5530,8 +5530,8 @@ h1_client_fin_before_pull_half(struct lws_context *cx, struct lws_vhost *vh)
 /*
  * A ws connection the server sends a frame it must not take: the client
  * fails the connection, with a masked close and nothing of the bad frame
- * given to the app (what came before it, rx, is), and lets it go once the
- * server answers the close.
+ * given to the app (what came before it, rx, is), and drops it at once: a
+ * server like that may never answer the close.
  */
 struct refused_frame {
 	const char	*name;
@@ -5546,7 +5546,6 @@ client_refuses(struct lws_context *cx, struct lws_vhost *vh, int cn,
 	       const char *resp_hdrs, int quiet, const struct refused_frame *c,
 	       size_t count)
 {
-	static const char close_ack[] = "\x88\x02\x03\xe8";
 	static struct transport tp;
 	unsigned int st;
 	size_t n, rxl;
@@ -5572,7 +5571,6 @@ client_refuses(struct lws_context *cx, struct lws_vhost *vh, int cn,
 			lwsl_hexdump_err(tp.tx, tp.tx_len);
 			return 1;
 		}
-		feed(cx, &tp, close_ack, sizeof(close_ack) - 1);
 		if (!tp.closed) {
 			lwsl_err("case %d: %s: not closed\n", cn, c[n].name);
 			return 1;
@@ -5586,8 +5584,10 @@ client_refuses(struct lws_context *cx, struct lws_vhost *vh, int cn,
 
 /*
  * 10: frame headers a ws client must not take from the server: RSV bits
- * with no extension negotiated to give them a meaning, and a frame longer
- * than lws will sit in one frame for (256MiB), the same as a server does
+ * with no extension negotiated to give them a meaning, an opcode that does not
+ * exist, a mask, and a frame longer than lws will sit in one frame for
+ * (256MiB), the same as a server does.  Nor a CLOSE with half a status, or one
+ * that may not be sent.
  */
 /*
  * 17: an h1 response whose body the client cannot frame is not read: a
@@ -5726,6 +5726,16 @@ client_refused_frames_half(struct lws_context *cx, struct lws_vhost *vh)
 		{ "ws-client-huge-frame",
 		  "\x82\x7f\x00\x00\x00\x00\x10\x00\x00\x01Hello", 15, "",
 		  1009 },
+		/* FIN, TEXT "He", then FIN, opcode 15, then FIN, TEXT "llo" */
+		{ "ws-client-opcode", "\x81\x02He\x8f\x00\x81\x03llo", 11, "He",
+		  1002 },
+		/* FIN, TEXT, MASK */
+		{ "ws-client-masked", "\x81\x85\0\0\0\0Hello", 11, "", 1002 },
+		/* CLOSE with the first byte of a status */
+		{ "ws-client-close-half-status", "\x88\x01\x03", 3, "", 1002 },
+		/* CLOSE 1005, 5000 */
+		{ "ws-client-close-no-status", "\x88\x02\x03\xed", 4, "", 1002 },
+		{ "ws-client-close-5000", "\x88\x02\x13\x88", 4, "", 1002 },
 	};
 
 	if (client_refuses(cx, vh, 10, "", 0, c, LWS_ARRAY_SIZE(c)))

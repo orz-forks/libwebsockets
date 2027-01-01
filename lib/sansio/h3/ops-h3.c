@@ -2268,7 +2268,7 @@ lws_h3_qpack_unblock(struct lws *nwsi, struct lws_h3_netconn *h3n)
 		struct lws *w = lws_container_of(d, struct lws,
 						 h3.qpack_blocked);
 
-		if (w->h3.qpack_dec_state &&
+		if (w->h3.qpack_dec_state && !lws_quic_stream_rx_over(w) &&
 		    w->h3.qpack_dec_state->ric <=
 				h3n->qpack_dec_ctx.dyn_table.insert_count) {
 			lws_h3_qpack_replay(nwsi, w);

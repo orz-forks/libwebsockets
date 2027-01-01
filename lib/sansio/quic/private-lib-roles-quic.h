@@ -1230,6 +1230,17 @@ void
 lws_quic_stream_cleanup(struct lws *wsi);
 void
 lws_quic_stream_close_later(struct lws *wsi, int abandon);
+
+/*
+ * A client's stream that is closing already, and only waits for the server to
+ * acknowledge what it sent, eg, as the server reset it.  h3 can't place what
+ * still comes of the answer: it took it for malformed, and ended the
+ * connection with every other request on it.  So it is dropped.  What it took
+ * of the connection's window is given back as the stream goes, see
+ * lws_quic_stream_cleanup()
+ */
+#define lws_quic_stream_rx_over(_w) (lwsi_role_client(_w) && \
+				     lwsi_close(_w) == LCS_FLUSHING_BEFORE_CLOSE)
 /*
  * Nonzero if any STREAM frame of the stream, or one saying that it is blocked,
  * waits to be sent, or if in_flight, waits for the peer to acknowledge it

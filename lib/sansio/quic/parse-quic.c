@@ -2289,6 +2289,7 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 					 * pass completes.
 					 */
 					if ((len || fin) &&
+					    !lws_quic_stream_rx_over(wsi_child) &&
 					    lws_dll2_is_detached(&wsi_child->quic.close_list)) {
 						lws_quic_rx_reassemble(nwsi, wsi_child, wsi_child->quic.qs,
 							       offset, &payload[pos], (size_t)len, 0, level);

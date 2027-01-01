@@ -6346,6 +6346,40 @@ lws_quic_child_can_write(struct lws *nwsi)
 	return 0;
 }
 
+#if defined(LWS_WITH_SERVER)
+/*
+ * Tell the app of the requests whose headers are all here.  A request keeps its
+ * ah until then, so that must not wait until we can send: a few connections
+ * whose peers never ack, or give no credit, would hold the whole pool.  What the
+ * app answers waits for its turn to write, like all else.
+ *
+ * An action may close any of the others: nothing is held across it.
+ */
+static void
+lws_quic_run_actions(struct lws *nwsi)
+{
+	lws_dll2_owner_t *o = &nwsi->quic.qn->action_owner;
+	uint32_t n = o->count;
+
+	while (n-- && o->head) {
+		struct lws *w = lws_container_of(o->head, struct lws,
+						 quic.action_list);
+
+		lws_dll2_remove(&w->quic.action_list);
+		if (lwsi_state(w) != LRS_DEFERRING_ACTION ||
+		    lwsi_flushing_to_close(w))
+			continue;
+
+		lws_wsi_mux_move_child_to_tail(w);
+		if (lws_rops_func_fidx(w->role_ops, LWS_ROPS_perform_user_POLLOUT).
+						perform_user_POLLOUT(w) == -1 &&
+		    !lws_dll2_is_detached(&w->mux.sibling_list))
+			lws_close_free_wsi(w, LWS_CLOSE_STATUS_NOSTATUS,
+					   "quic action close");
+	}
+}
+#endif
+
 static lws_handling_result_t
 rops_handle_POLLOUT_quic(struct lws *wsi)
 {
@@ -6391,6 +6425,9 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 	if (qn->handshake_done ||
 	    qn->early_data_status == LWS_0RTT_STATUS_ATTEMPTED ||
 	    qn->early_data_status == LWS_0RTT_STATUS_ACCEPTED) {
+#if defined(LWS_WITH_SERVER)
+		lws_quic_run_actions(wsi);
+#endif
 		/*
 		 * Quic's own limits held what is pending: nothing a stream
 		 * wrote now could go, and its asking for another turn would
@@ -7156,6 +7193,7 @@ lws_quic_stream_cleanup(struct lws *wsi)
 		return;
 
 	lws_dll2_remove(&wsi->quic.close_list);
+	lws_dll2_remove(&wsi->quic.action_list);
 
 	/* 1. Stop charging the held rx chunks against the connection... */
 	if (qn) {
@@ -7803,6 +7841,8 @@ lws_quic_netconn_destroy(struct lws_quic_netconn **pqn)
 	lws_mux_sids_destroy(&qn->sids);
 	while (qn->close_owner.head)
 		lws_dll2_remove(qn->close_owner.head);
+	while (qn->action_owner.head)
+		lws_dll2_remove(qn->action_owner.head);
 	lws_quic_idtr_destroy(&qn->peer_opened[0]);
 	lws_quic_idtr_destroy(&qn->peer_opened[1]);
 

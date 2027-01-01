@@ -578,6 +578,8 @@ struct lws_quic_netconn {
 	struct lws_mux_sids	sids;
 	/* those of its streams to close once what is going on is over */
 	lws_dll2_owner_t	close_owner;
+	/* those with a whole request that the app has not heard of yet */
+	lws_dll2_owner_t	action_owner;
 	/*
 	 * a server connection is on the pt's quic_halfopen while its handshake
 	 * is not done, then on its quic_established
@@ -1366,6 +1368,8 @@ struct _lws_quic_related {
 	 * closes after this rx or tx pass, see lws_quic_close_streams()
 	 */
 	lws_dll2_t close_list;
+	/* on its connection's action_owner, see lws_quic_run_actions() */
+	lws_dll2_t action_list;
 	/* a listener's Stateless Resets in this second, from sr_window_us */
 	lws_usec_t sr_window_us;
 	uint16_t sr_sent;

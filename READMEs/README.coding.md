@@ -494,7 +494,10 @@ come over that is refused on its own with `REFUSED_STREAM` /
 `H3_REQUEST_REJECTED`, which tell the client it may retry.  Requests that
 arrive whole, eg, a burst of GETs, are never refused for it.  While half of the
 pool or more is in use, an h3 connection may also have only 8 requests with part
-of their headers here, and further ones are refused the same way.  And on every role
+of their headers here, and further ones are refused the same way.  Once all of an
+h3 request's headers are here, `LWS_CALLBACK_HTTP` does not wait until the client
+takes data, so one that never acks or gives no credit holds no ahs with its GETs:
+only what the app answers has to wait for it.  And on every role
 a request body must keep up with a minimum average rate,
 `info.http_body_min_rate` bytes/s (default 500) after a grace time of
 `info.http_body_grace_secs` (default 20s) from the request's headers, besides

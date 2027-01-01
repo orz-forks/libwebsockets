@@ -3456,6 +3456,8 @@ lws_h3_rx_stream_data(struct lws *wsi, const uint8_t *buf, size_t len)
 						}
 
 						lws_wsi_event(wsi, LWS_WSIEV_REQ_HDRS_COMPLETE);
+						lws_dll2_add_tail(&wsi->quic.action_list,
+								  &nwsi->quic.qn->action_owner);
 						lws_callback_on_writable(wsi);
 						lwsl_debug("H3_TRACE: wsi %p transitioned to LRS_DEFERRING_ACTION and called callback_on_writable\n", wsi);
 					}

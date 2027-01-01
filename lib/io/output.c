@@ -595,6 +595,21 @@ lws_io_tx_choked_pollfd(struct lws *wsi)
 	return lws_plat_tx_choked(wsi);
 }
 
+/*
+ * io_ops tx_acked (lws-io-ops.h).  A connection on a transport is written
+ * through that, and what its poll fd says is about something else.
+ */
+int
+lws_io_tx_acked_pollfd(struct lws *wsi, uint64_t *sent, uint64_t *acked)
+{
+	if (wsi->io->transport || !lws_socket_is_valid(wsi->io->desc.sockfd))
+		return 1;
+
+	*sent = wsi->io->tx_bytes;
+
+	return lws_plat_tx_acked(wsi, *sent, acked);
+}
+
 int
 lws_ssl_capable_write_no_ssl(struct lws *wsi, unsigned char *buf, size_t len)
 {
@@ -673,8 +688,11 @@ lws_ssl_capable_write_no_ssl(struct lws *wsi, unsigned char *buf, size_t len)
 #if defined(LWS_WITH_UDP)
 post_send:
 #endif
-	if (n >= 0)
+	if (n >= 0) {
+		wsi->io->tx_bytes += (unsigned int)n;
+
 		return n;
+	}
 
 	if (en == LWS_EAGAIN ||
 	    en == LWS_EWOULDBLOCK ||

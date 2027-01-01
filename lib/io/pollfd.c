@@ -1097,6 +1097,7 @@ const lws_io_ops_t lws_io_ops_default = {
 	.tx_now		= lws_io_tx_now,
 #endif
 	.tx_choked	= lws_io_tx_choked_pollfd,
+	.tx_acked	= lws_io_tx_acked_pollfd,
 #if defined(LWS_WITH_SERVER) && defined(LWS_WITH_FILE_OPS)
 	.tx_file	= lws_serve_http_file_fragment,
 #endif

@@ -55,7 +55,7 @@
  * The version of lws_io_ops_t: its members, their order and what they
  * mean.  Any change to them changes it.
  */
-#define LWS_IO_OPS_ABI_VERSION 5
+#define LWS_IO_OPS_ABI_VERSION 6
 
 /*
  * The close request reaches the transport in phases, in this order over a
@@ -326,6 +326,13 @@ typedef struct lws_io_ops {
 	 * holds itself (a partial send, a compression remainder, frames
 	 * waiting for tx credit) it has already answered for:
 	 * lws_send_pipe_choked() asks this last. */
+	int (*tx_acked)(struct lws *wsi, uint64_t *sent, uint64_t *acked);
+	/**< (since ABI version 6) how much went to the transport under wsi, the
+	 * connection owning it, and how much of that the peer has
+	 * acknowledged, in bytes since it began.  Only good for comparing them
+	 * with each other and with earlier ones: what went before tls or a
+	 * proxy may not all be counted.  Returns 0, or nonzero if there is no
+	 * way to tell.  May be NULL, which is the same. */
 	int (*tx_file)(struct lws *wsi);
 	/**< the server wsi is sending a file: while the transport takes more,
 	 * ask the file for its next payload (lws_http_file_tx()) and write it,

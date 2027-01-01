@@ -54,6 +54,9 @@
 #endif
 
 #include <netinet/ip.h>
+#if defined(__linux__)
+#include <linux/sockios.h>
+#endif
 
 /*
  * would the socket under wsi, the connection owning it, block a write now.
@@ -78,6 +81,34 @@ lws_plat_tx_choked(struct lws *wsi)
 	/* okay to send another packet without blocking */
 
 	return 0;
+}
+
+/*
+ * how much of the sent bytes that the socket under wsi took has the peer
+ * acknowledged.  Asked by IO's lws_io_tx_acked_pollfd() only for a valid
+ * socket that is not under a transport.
+ */
+int
+lws_plat_tx_acked(struct lws *wsi, uint64_t sent, uint64_t *acked)
+{
+#if defined(__APPLE__) || defined(SIOCOUTQ)
+	int left;
+#if defined(__APPLE__)
+	socklen_t len = sizeof(left);
+
+	if (getsockopt(wsi->io->desc.sockfd, SOL_SOCKET, SO_NWRITE, &left,
+		       &len))
+#else
+	if (ioctl(wsi->io->desc.sockfd, SIOCOUTQ, &left))
+#endif
+		return 1;
+
+	*acked = sent - (unsigned int)left;
+
+	return 0;
+#else
+	return 1; /* no way to tell */
+#endif
 }
 
 int

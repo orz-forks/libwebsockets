@@ -65,7 +65,7 @@
 #endif
 
 /*
- * tx (lws_io_ops_t tx_push, tx_now, tx_choked, tx_file)
+ * tx (lws_io_ops_t tx_push, tx_now, tx_choked, tx_acked, tx_file)
  */
 
 /* tx, in its push spelling: lws_io_ops_t.tx_push */
@@ -93,6 +93,19 @@ static LWS_INLINE int
 lws_io_tx_choked(struct lws *wsi)
 {
 	return wsi->a.context->io_ops->tx_choked(wsi);
+}
+
+/*
+ * how much went to the transport and how much of it the peer acknowledged:
+ * lws_io_ops_t.tx_acked.  Nonzero if there is no way to tell
+ */
+static LWS_INLINE int
+lws_io_tx_acked(struct lws *wsi, uint64_t *sent, uint64_t *acked)
+{
+	if (!wsi->a.context->io_ops->tx_acked)
+		return 1;
+
+	return wsi->a.context->io_ops->tx_acked(wsi, sent, acked);
 }
 
 #if defined(LWS_WITH_SERVER) && defined(LWS_WITH_FILE_OPS)

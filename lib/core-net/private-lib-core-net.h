@@ -1216,6 +1216,8 @@ struct lws_io_adjunct {
 #ifdef _WIN32
 	unsigned int			sock_send_blocking:1;
 #endif
+	uint64_t			tx_bytes; /* that the socket took, tls'
+						   * included */
 	/* the connection's addresses, family and route */
 	lws_sockaddr46			sa46_local;
 	/*

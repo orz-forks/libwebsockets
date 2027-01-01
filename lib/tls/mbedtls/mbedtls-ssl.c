@@ -174,6 +174,19 @@ lws_ssl_pending(struct lws *wsi)
 	return (int)mbedtls_ssl_get_bytes_avail(&wsi->io->tls.ssl->ssl);
 }
 
+/* ctx is the conn's net: count what the socket took, for lws_io_tx_acked() */
+int
+lws_mbedtls_net_send(void *ctx, const unsigned char *buf, size_t len)
+{
+	lws_tls_conn *conn = lws_container_of(ctx, lws_tls_conn, net);
+	int n = lws_plat_mbedtls_net_send(ctx, buf, len);
+
+	if (n > 0)
+		conn->wsi->io->tx_bytes += (unsigned int)n;
+
+	return n;
+}
+
 int
 lws_ssl_capable_write(struct lws *wsi, unsigned char *buf, size_t len)
 {

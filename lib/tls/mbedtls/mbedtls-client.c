@@ -27,7 +27,6 @@
 const char *mbedtls_client_preload_filepath;
 #include "private-lib-tls-mbedtls.h"
 
-extern int lws_plat_mbedtls_net_send(void *ctx, const unsigned char *buf, size_t len);
 extern int lws_plat_mbedtls_net_recv(void *ctx, unsigned char *buf, size_t len);
 
 #if defined(LWS_WITH_TLS_JIT_TRUST) && defined(LWS_HAVE_mbedtls_ssl_set_verify)
@@ -224,7 +223,7 @@ lws_ssl_client_bio_create(struct lws *wsi)
 	}
 
 	conn->net.MBEDTLS_PRIVATE_V30_ONLY(fd) = (int)wsi->io->desc.sockfd;
-	mbedtls_ssl_set_bio(&conn->ssl, &conn->net, lws_plat_mbedtls_net_send, lws_plat_mbedtls_net_recv, NULL);
+	mbedtls_ssl_set_bio(&conn->ssl, &conn->net, lws_mbedtls_net_send, lws_plat_mbedtls_net_recv, NULL);
 
 	return 0;
 }

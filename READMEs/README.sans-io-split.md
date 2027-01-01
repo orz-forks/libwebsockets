@@ -224,6 +224,7 @@ embedder carries nothing that needs it.
 | tx | `tx_push` | take these framed bytes now (the push) | `lws_io_tx_push()` |
 | tx | `tx_now` (optional) | pull a datagram connection's tx now | `lws_io_tx_now()` |
 | tx | `tx_choked` | would the transport block a write now | `lws_io_tx_choked_pollfd()` (a transport connection is not choked by its poll fd; a socket asks `lws_plat_tx_choked()`) |
+| tx | `tx_acked` (optional) | how much went out, and how much of it the peer acknowledged | `lws_io_tx_acked_pollfd()` (a socket asks `lws_plat_tx_acked()`) |
 | tx | `tx_file` (optional) | drive a served file into the transport | `lws_serve_http_file_fragment()` |
 | service | `service_writable` | want_write served now | `lws_service_wsi_as_writable()` |
 | service | `service_now` | rx served now | `lws_io_service_now()` |

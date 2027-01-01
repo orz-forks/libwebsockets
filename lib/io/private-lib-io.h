@@ -597,6 +597,11 @@ int
 lws_io_tx_choked_pollfd(struct lws *wsi);
 int
 lws_plat_tx_choked(struct lws *wsi);
+/* what went to the socket and what the peer acknowledged of it: IO's, then the socket's */
+int
+lws_io_tx_acked_pollfd(struct lws *wsi, uint64_t *sent, uint64_t *acked);
+int
+lws_plat_tx_acked(struct lws *wsi, uint64_t sent, uint64_t *acked);
 
 /* service */
 int

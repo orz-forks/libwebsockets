@@ -72,6 +72,12 @@ lws_plat_tx_choked(struct lws *wsi)
 }
 
 int
+lws_plat_tx_acked(struct lws *wsi, uint64_t sent, uint64_t *acked)
+{
+	return 1; /* no way to tell */
+}
+
+int
 lws_poll_listen_fd(struct lws_pollfd *fd)
 {
 //	return poll(fd, 1, 0);

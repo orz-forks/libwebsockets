@@ -61,6 +61,55 @@ lws_plat_tx_choked(struct lws *wsi)
 		       &tv);
 }
 
+/* mstcpip.h only has these when built for Windows 10 1703 or later */
+#define LWS_SIO_TCP_INFO	_WSAIORW(IOC_VENDOR, 39)
+
+struct lws_tcp_info_v0 {
+	int	State;
+	ULONG	Mss;
+	ULONG64	ConnectionTimeMs;
+	BOOLEAN	TimestampsEnabled;
+	ULONG	RttUs;
+	ULONG	MinRttUs;
+	ULONG	BytesInFlight;
+	ULONG	Cwnd;
+	ULONG	SndWnd;
+	ULONG	RcvWnd;
+	ULONG	RcvBuf;
+	ULONG64	BytesOut;
+	ULONG64	BytesIn;
+	ULONG	BytesReordered;
+	ULONG	BytesRetrans;
+	ULONG	FastRetrans;
+	ULONG	DupAcksIn;
+	ULONG	TimeoutEpisodes;
+	UCHAR	SynRetrans;
+};
+
+/*
+ * how much of the sent bytes that the socket under wsi took has the peer
+ * acknowledged.  Asked by IO's lws_io_tx_acked_pollfd() only for a valid
+ * socket that is not under a transport.
+ */
+int
+lws_plat_tx_acked(struct lws *wsi, uint64_t sent, uint64_t *acked)
+{
+	struct lws_tcp_info_v0 info;
+	DWORD version = 0, got = 0;
+
+	(void)sent;
+
+	if (WSAIoctl(wsi->io->desc.sockfd, LWS_SIO_TCP_INFO, &version,
+		     sizeof(version), &info, sizeof(info), &got, NULL, NULL) ||
+	    got < sizeof(info))
+		return 1;
+
+	/* BytesOut has what was sent again each time */
+	*acked = info.BytesOut - info.BytesRetrans - info.BytesInFlight;
+
+	return 0;
+}
+
 int
 lws_poll_listen_fd(struct lws_pollfd *fd)
 {

@@ -120,6 +120,11 @@ struct lws_tls_conn {
 };
 
 typedef struct lws_tls_conn lws_tls_conn;
+
+/* lws_plat_mbedtls_net_send(), and counts for lws_io_tx_acked() */
+int
+lws_mbedtls_net_send(void *ctx, const unsigned char *buf, size_t len);
+
 typedef struct lws_tls_ctx lws_tls_ctx;
 typedef void lws_tls_bio;
 

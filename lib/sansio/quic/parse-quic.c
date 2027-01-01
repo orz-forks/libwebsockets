@@ -667,7 +667,7 @@ lws_quic_rx_fin_h3_critical(struct lws *nwsi, struct lws *wsi_child)
 static void
 lws_quic_rx_fin_raw(struct lws *wsi, struct lws_quic_stream *qs)
 {
-	if (!qs->is_unidirectional && !qs->sent_fin
+	if (!qs->is_unidirectional && !lws_quic_stream_fin_out(qs)
 #if defined(LWS_ROLE_WT)
 	    && !wsi->wt.is_session
 #endif
@@ -878,14 +878,18 @@ lws_quic_rx_reassemble(struct lws *nwsi, struct lws *wsi_child, struct lws_quic_
  * initial_max_stream_data_bidi_remote, and for a uni stream (which can only
  * be one we opened, if we are to send on it), initial_max_stream_data_uni.
  *
- * The values are up to 2^62 - 1 and saturate at INT32_MAX.  A value of 0 is
- * taken as the parameter having been absent, which gets 65535.
+ * The values are up to 2^62 - 1 and saturate at INT32_MAX.  One the peer left
+ * out is 0: the stream waits for its MAX_STREAM_DATA.  Only a stream that is
+ * to go in 0-RTT is made before there are any, and gets 65535.
  */
 int32_t
 lws_quic_peer_initial_stream_cr(const struct lws_quic_netconn *qn, int bidi,
 				int locally_initiated)
 {
 	uint64_t val;
+
+	if (!qn->tp_parsed)
+		return 65535;
 
 	if (!bidi)
 		val = qn->peer_initial_max_stream_data_uni;
@@ -894,10 +898,58 @@ lws_quic_peer_initial_stream_cr(const struct lws_quic_netconn *qn, int bidi,
 			qn->peer_initial_max_stream_data_bidi_remote :
 			qn->peer_initial_max_stream_data_bidi_local;
 
-	if (!val)
-		return 65535;
-
 	return lws_txc_limit_to_cr(val, 0);
+}
+
+/*
+ * The peer raised its limit for a stream it has yet to open: keep the highest
+ */
+static int
+lws_quic_early_limit_keep(struct lws_quic_netconn *qn, uint64_t stream_id,
+			  uint64_t limit)
+{
+	struct lws_quic_early_limit *el;
+
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&qn->early_limits)) {
+		el = lws_container_of(d, struct lws_quic_early_limit, list);
+
+		if (el->stream_id == stream_id) {
+			if (limit > el->limit)
+				el->limit = limit;
+			return 0;
+		}
+	} lws_end_foreach_dll(d);
+
+	el = lws_zalloc(sizeof(*el), "quic early limit");
+	if (!el)
+		return 1;
+
+	el->stream_id = stream_id;
+	el->limit = limit;
+	lws_dll2_add_tail(&el->list, &qn->early_limits);
+
+	return 0;
+}
+
+/* The stream is opened, or never will be: what was kept for it, or 0 */
+static uint64_t
+lws_quic_early_limit_take(struct lws_quic_netconn *qn, uint64_t stream_id)
+{
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&qn->early_limits)) {
+		struct lws_quic_early_limit *el = lws_container_of(d,
+					struct lws_quic_early_limit, list);
+		uint64_t limit = el->limit;
+
+		if (el->stream_id == stream_id) {
+			lws_dll2_remove(&el->list);
+			lws_free(el);
+			return limit;
+		}
+	} lws_end_foreach_dll(d);
+
+	return 0;
 }
 
 /*
@@ -1500,6 +1552,8 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 						type, 0);
 					return -1;
 				}
+
+				lws_quic_early_limit_take(qn, stream_id);
 
 				/* the connection's first one has its wsi already */
 				if (!wsi_child &&
@@ -2238,6 +2292,10 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 						wsi_child->quic.qs->is_server_initiated ==
 								nwsi->quic.qn->is_server);
 					wsi_child->txc.peer_tx_cr_est = wsi_child->txc.tx_cr;
+					/* ... or more, if it said so already */
+					wsi_child->txc.tx_cr = lws_txc_cr_add(wsi_child->txc.tx_cr,
+						lws_txc_limit_raise(wsi_child->txc.tx_cr,
+							lws_quic_early_limit_take(qn, stream_id), 0));
 				}
 
 				/* Dynamic Flow Control Enforcement */
@@ -2380,6 +2438,14 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 
 						if (delta)
 							lws_wsi_tx_credit(child, LWSTXCR_US_TO_PEER, delta);
+					} else if (is_peer_initiated &&
+						   !lws_quic_idtr_is_opened(&qn->peer_opened[0],
+								stream_id >> 2) &&
+						   lws_quic_early_limit_keep(qn, stream_id,
+								max_stream_data)) {
+						lws_quic_enter_closing_state(nwsi,
+							LWS_QUIC_ERR_INTERNAL_ERROR, type, 0);
+						return -1;
 					}
 				}
 				break;
@@ -2422,6 +2488,7 @@ lws_quic_parse_transport_parameters(struct lws *wsi, const uint8_t *buf, size_t 
 	uint64_t param_id, param_len, val = 0;
 	uint64_t seen_params[64];
 	size_t num_seen = 0;
+	struct lws *nwsi;
 
 	if (!qn)
 		return -1;
@@ -2533,18 +2600,7 @@ lws_quic_parse_transport_parameters(struct lws *wsi, const uint8_t *buf, size_t 
 			break;
 		case 0x04: /* initial_max_data */
 			if (lws_quic_parse_varint(&buf[pos], param_len, &val) == param_len) {
-				struct lws *nwsi = qn->nwsi ? qn->nwsi : wsi;
-
 				qn->peer_initial_max_data = val;
-				/*
-				 * The connection's tx credit is what's left of
-				 * this absolute limit (up to 2^62 - 1), after
-				 * anything we already sent as 0-RTT.  It's what
-				 * we may send, so it says nothing about what the
-				 * peer may send us, peer_tx_cr_est.
-				 */
-				nwsi->txc.tx_cr = lws_txc_limit_to_cr(val,
-							qn->tx_conn_offset);
 			} else return -1;
 			break;
 		case 0x05: /* initial_max_stream_data_bidi_local */
@@ -2775,6 +2831,17 @@ lws_quic_parse_transport_parameters(struct lws *wsi, const uint8_t *buf, size_t 
 		lwsl_wsi_err(wsi, "QUIC TP error: retry_source_connection_id is missing after a Retry");
 		return -1;
 	}
+
+	/*
+	 * The connection's tx credit is what's left of the peer's absolute
+	 * initial_max_data (up to 2^62 - 1, or 0 if it is not there), after
+	 * anything we already sent as 0-RTT.  It's what we may send, so it says
+	 * nothing about what the peer may send us, peer_tx_cr_est.
+	 */
+	nwsi = qn->nwsi ? qn->nwsi : wsi;
+	nwsi->txc.tx_cr = lws_txc_limit_to_cr(qn->peer_initial_max_data,
+					      qn->tx_conn_offset);
+	lws_quic_conn_tx_release(nwsi);
 
 	return 0;
 }

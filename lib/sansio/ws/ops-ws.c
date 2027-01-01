@@ -2617,9 +2617,18 @@ rops_callback_on_writable_ws(struct lws *wsi)
 	return 0;
 }
 
+#if defined(LWS_ROLE_QUIC)
+extern int rops_tx_credit_quic(struct lws *wsi, char peer_to_us, int add);
+#endif
+
 static int
 rops_tx_credit_ws(struct lws *wsi, char peer_to_us, int add)
 {
+#if defined(LWS_ROLE_QUIC)
+	/* ws-over-h3: the same with its quic stream */
+	if (wsi->quic.qs)
+		return rops_tx_credit_quic(wsi, peer_to_us, add);
+#endif
 #if defined(LWS_WITH_HTTP2)
 	/*
 	 * ws-over-h2: flow control belongs to the encapsulating h2 stream.

@@ -347,7 +347,8 @@ struct lws_quic_tx_frame {
 	/*
 	 * membership in pending_tx or in_flight: a frame joins pending_tx by
 	 * lws_quic_frame_pend(), and leaves either by lws_quic_frame_unlink()
-	 * or lws_quic_frame_free()
+	 * or lws_quic_frame_free().  Before that, a STREAM frame past the
+	 * peer's credit is in its stream's tx_held.
 	 */
 	lws_dll2_t		list;
 	/*
@@ -449,6 +450,16 @@ struct lws_quic_idtr {
 	uint32_t			alloc;
 };
 
+/*
+ * A MAX_STREAM_DATA for a stream the peer has not opened yet: it may arrive
+ * ahead of the stream's first STREAM frame, and is not sent again
+ */
+struct lws_quic_early_limit {
+	lws_dll2_t		list;
+	uint64_t		stream_id;
+	uint64_t		limit;
+};
+
 struct lws_quic_stream {
 	struct lws		*wsi; /* The child WSI representing this stream */
 	uint64_t		stream_id;
@@ -456,6 +467,7 @@ struct lws_quic_stream {
 	uint64_t		rx_offset;
 	struct lws_quic_rx_held	rx_held; /* out-of-order data */
 
+	/* what went to pending_tx, so what the peer's limits were used for */
 	uint64_t		tx_offset;
 	/*
 	 * Frames wait in the nwsi's pending_tx list, not here, and then in its
@@ -465,6 +477,12 @@ struct lws_quic_stream {
 	lws_dll2_owner_t	tx_frames;
 	uint32_t		tx_unsent; /* those in pending_tx that aren't
 					    * MAX_STREAM_DATA */
+	/*
+	 * ... but for STREAM frames the peer gave no credit for yet, which wait
+	 * here, in order, see lws_quic_stream_tx_release().  They have no
+	 * offset until they leave.
+	 */
+	lws_dll2_owner_t	tx_held;
 
 	uint64_t		tx_max_data;
 	uint64_t		rx_max_data;
@@ -661,11 +679,18 @@ struct lws_quic_netconn {
 	uint64_t		next_stream_id_unidi_local;
 	/* the peer's streams we opened, [0] bidi, [1] unidi */
 	struct lws_quic_idtr	peer_opened[2];
+	/* struct lws_quic_early_limit, at most one for each it may open */
+	lws_dll2_owner_t	early_limits;
 
 	/* Frames waiting to be bundled into outgoing packets */
 	lws_dll2_owner_t	pending_tx[LWS_QUIC_LEVEL_COUNT];
 	/* the payload of the frames in that of the App level */
 	size_t			pending_app_len;
+	/*
+	 * Streams whose tx_held waits for the connection's credit, not for
+	 * their own, in the order they came to need it
+	 */
+	lws_dll2_owner_t	tx_held_owner;
 
 	/*
 	 * Frames that have been sent but are unacknowledged.  Each list is in
@@ -1246,10 +1271,16 @@ lws_quic_stream_close_later(struct lws *wsi, int abandon);
 				     lwsi_close(_w) == LCS_FLUSHING_BEFORE_CLOSE)
 /*
  * Nonzero if any STREAM frame of the stream, or one saying that it is blocked,
- * waits to be sent, or if in_flight, waits for the peer to acknowledge it
+ * waits to be sent, or if in_flight, waits for the peer: to acknowledge it, or
+ * to give it credit
  */
 int
 lws_quic_stream_has_tx(struct lws *wsi, int in_flight);
+/* the peer let go all we have to send on the stream, and that is its end */
+#define lws_quic_stream_fin_out(_qs) ((_qs)->sent_fin && !(_qs)->tx_held.count)
+/* the connection's credit was raised: streams that wait for it go on */
+void
+lws_quic_conn_tx_release(struct lws *nwsi);
 
 /* f waits to be sent, behind those that do already */
 void
@@ -1373,6 +1404,9 @@ struct _lws_quic_related {
         struct lws_quic_stream *qs; /* malloc'd for stream child wsi */
 
         lws_usec_t quic_race_start_us;
+
+	/* on its connection's tx_held_owner */
+	lws_dll2_t tx_held_list;
 
 	/* a listener's tx pass: its replies, then its connections' packets */
 	lws_dll2_owner_t tx_replies;

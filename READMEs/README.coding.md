@@ -599,6 +599,12 @@ for outgoing headers you must:
  and return having asked for callback on writable, it will only come back when
  more tx credit has arrived for your stream.
 
+ In http/3 the headers use credit too, and so do small writes like the end of a
+ response that you may not have asked for credit for.  That is no problem: lws
+ keeps what the peer has no room for yet, and sends it, in order, when more
+ credit arrives.  It is not a reason to write a big body without asking: all of
+ it would wait in memory.
+
  4) Header names with captital letters are illegal in http/2.  Header names in
  http/1 are case insensitive.  So if you generate headers by name, change all
  your header name strings to lower-case to be compatible both ways.

@@ -162,6 +162,9 @@ lws_quic_stream_has_tx(struct lws *wsi, int in_flight)
 	if (qs->tx_unsent)
 		return 1;
 
+	if (in_flight && qs->tx_held.count)
+		return 1;
+
 	if (in_flight)
 		lws_start_foreach_dll(struct lws_dll2 *, d,
 				      lws_dll2_get_head(&qs->tx_frames)) {
@@ -1259,6 +1262,188 @@ lws_quic_stream_peer_half_over(struct lws *wsi)
 }
 
 /*
+ * Tell the peer that it holds up stream w (RFC 9000 4.1), once for each limit
+ * it gives
+ */
+static void
+lws_quic_stream_blocked(struct lws *nwsi, struct lws *w)
+{
+	struct lws_quic_stream *qs = w->quic.qs;
+	struct lws_quic_tx_frame *f;
+
+	if (w->quic.tx_blocked_sent)
+		return;
+
+	/*
+	 * Stream 0 is there from the ALPN migration on.  Until the peer opens
+	 * it, it is an error to it that we name it
+	 */
+	if (qs && !(qs->stream_id & 3) && nwsi->quic.qn->is_server &&
+	    !lws_quic_idtr_is_opened(&nwsi->quic.qn->peer_opened[0],
+				     qs->stream_id >> 2))
+		return;
+
+	w->quic.tx_blocked_sent = 1;
+	f = lws_zalloc(sizeof(*f), "quic sdb");
+	if (!f)
+		return;
+
+	f->type = LWS_QUIC_FT_STREAM_DATA_BLOCKED;
+	f->stream_id = w->mux.my_sid;
+	/* the limit we are blocked at */
+	f->limit = (qs ? qs->tx_offset : 0) +
+			(uint64_t)(w->txc.tx_cr > 0 ? w->txc.tx_cr : 0);
+	lws_quic_dbg_1rtt_account(nwsi->quic.qn, f, "stream-data-blocked");
+	if (qs)
+		lws_dll2_add_tail(&f->stream_list, &qs->tx_frames);
+	lws_quic_frame_pend_first(nwsi->quic.qn, LWS_QUIC_LEVEL_APP, f);
+	lws_callback_on_writable(nwsi);
+}
+
+/* ... and the same for the connection */
+static void
+lws_quic_conn_blocked(struct lws *nwsi)
+{
+	struct lws_quic_netconn *qn = nwsi->quic.qn;
+	struct lws_quic_tx_frame *f;
+
+	if (nwsi->quic.tx_blocked_sent)
+		return;
+
+	nwsi->quic.tx_blocked_sent = 1;
+	f = lws_zalloc(sizeof(*f), "quic db");
+	if (!f)
+		return;
+
+	f->type = LWS_QUIC_FT_DATA_BLOCKED;
+	f->limit = qn->tx_conn_offset +
+			(uint64_t)(nwsi->txc.tx_cr > 0 ? nwsi->txc.tx_cr : 0);
+	lws_quic_dbg_1rtt_account(qn, f, "data-blocked");
+	lws_quic_frame_pend_first(qn, LWS_QUIC_LEVEL_APP, f);
+	lws_callback_on_writable(nwsi);
+}
+
+/* what a stream sends usually goes in Application level, but check for 0-RTT */
+static int
+lws_quic_tx_level(const struct lws_quic_netconn *qn,
+		  const struct lws_quic_stream *qs)
+{
+	return !qn->is_server && !qn->handshake_done &&
+	       qn->early_data_status == LWS_0RTT_STATUS_ATTEMPTED &&
+	       qs && qs->opted_into_early_data ?
+				LWS_QUIC_LEVEL_EARLY : LWS_QUIC_LEVEL_APP;
+}
+
+/*
+ * What was written on stream w goes to pending_tx as far as the peer's credit
+ * for the stream and for the connection reaches, cutting a frame where it ends.
+ * It is only here that credit is used, so whoever writes more than there is,
+ * eg, a HEADERS frame, which can't be written in parts, does not overrun the
+ * peer: the rest goes once it raised its limit.
+ */
+static void
+lws_quic_stream_tx_release(struct lws *nwsi, struct lws *w)
+{
+	struct lws_quic_netconn *qn = nwsi->quic.qn;
+	struct lws_quic_stream *qs = w->quic.qs;
+	int level = lws_quic_tx_level(qn, qs), any = 0;
+
+	while (qs->tx_held.head) {
+		struct lws_quic_tx_frame *f = lws_container_of(qs->tx_held.head,
+					struct lws_quic_tx_frame, list);
+		int32_t cr = w->txc.tx_cr < nwsi->txc.tx_cr ?
+					w->txc.tx_cr : nwsi->txc.tx_cr;
+
+		/* a FIN on its own needs no credit */
+		if (f->len && cr <= 0)
+			break;
+
+		if (f->len > (size_t)(cr > 0 ? cr : 0)) {
+			struct lws_quic_tx_frame *part = lws_malloc(
+				sizeof(*part) + (size_t)cr, "quic tx part");
+
+			if (!part) {
+				/* nothing would have it go on */
+				lws_quic_stream_close_later(w, 1);
+				lws_dll2_remove(&w->quic.tx_held_list);
+				return;
+			}
+
+			*part = *f;
+			lws_dll2_clear(&part->list);
+			lws_dll2_clear(&part->stream_list);
+			lws_dll2_add_tail(&part->stream_list, &qs->tx_frames);
+			part->type &= 0xfe; /* the FIN is the rest's */
+			part->len = (size_t)cr;
+			part->data = (uint8_t *)&part[1];
+			memcpy(part->data, f->data, (size_t)cr);
+			f->data += cr;
+			f->len -= (size_t)cr;
+			f = part;
+		} else
+			lws_dll2_remove(&f->list);
+
+		f->offset = qs->tx_offset;
+
+#if defined(LWS_WITH_SYS_FAULT_INJECTION)
+		if (!f->offset && !qs->fi_replay &&
+		    lws_fi(&w->fic, "quic_stream_replay")) {
+			struct lws_quic_tx_frame *r = lws_malloc(
+				sizeof(*f) + f->len, "quic fi replay");
+
+			if (r) {
+				*r = *f;
+				lws_dll2_clear(&r->stream_list);
+				r->data = (uint8_t *)&r[1];
+				memcpy(r->data, f->data, f->len);
+				qs->fi_replay = r;
+			}
+		}
+#endif
+
+		qs->tx_offset += f->len;
+		qn->tx_conn_offset += f->len;
+		w->txc.tx_cr -= (int32_t)f->len;
+		nwsi->txc.tx_cr -= (int32_t)f->len;
+
+		if (level == LWS_QUIC_LEVEL_APP)
+			lws_quic_dbg_1rtt_account(qn, f, "stream-write");
+		lws_quic_frame_pend(qn, level, f);
+		any = 1;
+
+		if ((f->type & 0x01) && (qs->is_unidirectional ||
+					  lws_quic_stream_peer_half_over(w)))
+			lws_quic_stream_close_later(w, 0);
+	}
+
+	if (qs->tx_held.head && w->txc.tx_cr > 0) {
+		if (lws_dll2_is_detached(&w->quic.tx_held_list))
+			lws_dll2_add_tail(&w->quic.tx_held_list,
+					  &qn->tx_held_owner);
+		lws_quic_conn_blocked(nwsi);
+	} else {
+		lws_dll2_remove(&w->quic.tx_held_list);
+		if (qs->tx_held.head)
+			lws_quic_stream_blocked(nwsi, w);
+	}
+
+	/* Wake up the event loop to send the packet */
+	if (any)
+		lws_callback_on_writable(w);
+}
+
+void
+lws_quic_conn_tx_release(struct lws *nwsi)
+{
+	lws_dll2_owner_t *o = &nwsi->quic.qn->tx_held_owner;
+
+	/* each one uses the credit up, or leaves the list */
+	while (o->head && nwsi->txc.tx_cr > 0)
+		lws_quic_stream_tx_release(nwsi, lws_container_of(o->head,
+					struct lws, quic.tx_held_list));
+}
+
+/*
  * The pass is over: close the streams that asked for it meanwhile.  Closing
  * one may have the user close others of them, or ask for more to be closed,
  * which waits for the next pass.
@@ -2311,7 +2496,8 @@ lws_quic_stream_frames(struct lws_quic_netconn *qn, struct lws *w,
 {
 	uint64_t sid = w->quic.qs->stream_id;
 
-	return lws_quic_dump_frames(w, NULL, &qn->pending_tx[LWS_QUIC_LEVEL_APP],
+	return w->quic.qs->tx_held.count ||
+	       lws_quic_dump_frames(w, NULL, &qn->pending_tx[LWS_QUIC_LEVEL_APP],
 				    sid, now, 0) ||
 	       lws_quic_dump_frames(w, NULL, &qn->in_flight[LWS_QUIC_LEVEL_APP],
 				    sid, now, 0);
@@ -2372,7 +2558,8 @@ lws_quic_dump_stream(struct lws_quic_netconn *qn, struct lws *w,
 	 */
 	lwsl_wsi_notice(w, "  stream %llu: role %s, state 0x%x, close phase "
 			"%s, wants write %d, tx_offset %llu, tx credit %d, "
-			"fin sent %d, fin rx %d, lws holds %u tx",
+			"fin sent %d, fin rx %d, lws holds %u tx, %u frames wait "
+			"for credit",
 			(unsigned long long)qs->stream_id,
 			w->role_ops ? w->role_ops->name : "none",
 			(unsigned int)lwsi_state(w),
@@ -2382,7 +2569,8 @@ lws_quic_dump_stream(struct lws_quic_netconn *qn, struct lws *w,
 			w->mux.requested_POLLOUT,
 			(unsigned long long)qs->tx_offset, (int)w->txc.tx_cr,
 			qs->sent_fin, qs->fin_received,
-			(unsigned int)lws_buflist_total_len(&w->buflist_out));
+			(unsigned int)lws_buflist_total_len(&w->buflist_out),
+			(unsigned int)qs->tx_held.count);
 	/* and how far its rx got: what it waits for, what it holds past it */
 	lwsl_wsi_notice(w, "  stream %llu rx: offset %llu, highest %llu, "
 			"max data %llu, %u chunks held out of order",
@@ -6458,8 +6646,11 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 		if (blocked && !eagain_blocked)
 			goto end_children;
 
-		if (lws_wsi_txc_check_skint(&wsi->txc, (int32_t)wsi->txc.tx_cr))
+		if (lws_wsi_txc_check_skint(&wsi->txc, (int32_t)wsi->txc.tx_cr)) {
+			if (wsi->mux.pollout_owner.count)
+				lws_quic_conn_blocked(wsi);
 			goto end_children;
+		}
 		if (nwsi && lws_wsi_txc_check_skint(&nwsi->txc, (int32_t)nwsi->txc.tx_cr))
 			goto end_children;
 
@@ -6527,24 +6718,7 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 
 			if (lws_wsi_txc_check_skint(&w->txc, w->txc.tx_cr) ||
 			    (stream_credit <= 0 && w->txc.tx_cr < conn_cr)) {
-				if (!w->quic.tx_blocked_sent) {
-					struct lws_quic_tx_frame *f_sdb = lws_zalloc(sizeof(*f_sdb), "quic sdb");
-					if (f_sdb) {
-						f_sdb->type = LWS_QUIC_FT_STREAM_DATA_BLOCKED;
-						f_sdb->stream_id = w->mux.my_sid;
-						/* the limit we are blocked at */
-						f_sdb->limit = (w->quic.qs ? w->quic.qs->tx_offset : 0) +
-							(uint64_t)(w->txc.tx_cr > 0 ? w->txc.tx_cr : 0);
-						lws_quic_dbg_1rtt_account(qn, f_sdb, "stream-data-blocked-fairshare");
-						if (w->quic.qs)
-							lws_dll2_add_tail(&f_sdb->stream_list,
-									  &w->quic.qs->tx_frames);
-						lws_quic_frame_pend_first(qn, LWS_QUIC_LEVEL_APP,
-									  f_sdb);
-					}
-					w->quic.tx_blocked_sent = 1;
-					lws_callback_on_writable(wsi);
-				}
+				lws_quic_stream_blocked(wsi, w);
 				if (!lwsi_flushing_to_close(w)) {
 					lws_wsi_mux_pollout_clear(w);
 					continue;
@@ -6557,8 +6731,11 @@ rops_handle_POLLOUT_quic(struct lws *wsi)
 			 * peer's MAX_DATA, or its ACK.  This one stays where it
 			 * is, to be the first to have its turn then.
 			 */
-			if (usable_credit <= 0 && !lwsi_flushing_to_close(w))
+			if (usable_credit <= 0 && !lwsi_flushing_to_close(w)) {
+				if (lws_quic_credit_payload(conn_cr) <= 0)
+					lws_quic_conn_blocked(wsi);
 				break;
+			}
 
 			/*
 			 * fair-share: the last child from now, for what asks
@@ -6711,46 +6888,6 @@ rops_write_role_protocol_quic(struct lws *wsi, unsigned char *buf, size_t len,
 		return 0;
 	}
 
-	/* Enforce stream and connection flow control limits */
-	if (len > 0) {
-		int did_enqueue = 0;
-		if (wsi->txc.tx_cr <= 0 && !wsi->quic.tx_blocked_sent) {
-			/* Generate STREAM_DATA_BLOCKED */
-			struct lws_quic_tx_frame *f_sdb = lws_zalloc(sizeof(*f_sdb), "quic sdb");
-			if (f_sdb) {
-				f_sdb->type = LWS_QUIC_FT_STREAM_DATA_BLOCKED;
-				f_sdb->stream_id = wsi->mux.my_sid;
-				f_sdb->limit = wsi->quic.qs ? wsi->quic.qs->tx_offset : 0;
-				lws_quic_dbg_1rtt_account(qn, f_sdb, "stream-data-blocked");
-				if (wsi->quic.qs)
-					lws_dll2_add_tail(&f_sdb->stream_list,
-							  &wsi->quic.qs->tx_frames);
-				lws_quic_frame_pend_first(qn, LWS_QUIC_LEVEL_APP,
-							  f_sdb);
-			}
-			wsi->quic.tx_blocked_sent = 1;
-			did_enqueue = 1;
-		}
-
-		if (nwsi && nwsi != wsi && nwsi->txc.tx_cr <= 0 && !nwsi->quic.tx_blocked_sent) {
-			/* Generate DATA_BLOCKED */
-			struct lws_quic_tx_frame *f_db = lws_zalloc(sizeof(*f_db), "quic db");
-			if (f_db) {
-				f_db->type = LWS_QUIC_FT_DATA_BLOCKED;
-				f_db->limit = qn->tx_conn_offset;
-				lws_quic_dbg_1rtt_account(qn, f_db, "data-blocked");
-				lws_quic_frame_pend_first(qn, LWS_QUIC_LEVEL_APP,
-							  f_db);
-			}
-			nwsi->quic.tx_blocked_sent = 1;
-			did_enqueue = 1;
-		}
-
-		/* Kick output to send these control frames */
-		if (did_enqueue)
-			lws_callback_on_writable(nwsi ? nwsi : wsi);
-	}
-
 	f = lws_zalloc(sizeof(*f) + len, "quic tx frame");
 	if (!f)
 		return -1;
@@ -6760,74 +6897,35 @@ rops_write_role_protocol_quic(struct lws *wsi, unsigned char *buf, size_t len,
 	memcpy(f->data, buf, len);
 
 	if (((*wp) & 0x1f) == LWS_WRITE_QUIC_DATAGRAM) {
-		/* It's a DATAGRAM frame */
+		int level = lws_quic_tx_level(qn, wsi->quic.qs);
+
+		/* It's a DATAGRAM frame: no stream's, and it needs no credit */
 		f->type = LWS_QUIC_FT_DATAGRAM + 1; /* with LEN */
-		f->stream_id = 0; /* Datagrams aren't attached to a stream ID */
-		f->offset = 0;
-	} else {
-		f->type = LWS_QUIC_FT_STREAM | 0x02 | 0x04; /* STREAM | OFF | LEN */
-		if (((*wp) & LWS_WRITE_H2_STREAM_END) ||
-		    ((*wp) & 0x1f) == LWS_WRITE_HTTP_FINAL) {
-			f->type |= 0x01; /* FIN */
-			if (wsi->quic.qs) {
-				wsi->quic.qs->sent_fin = 1;
-				if (wsi->quic.qs->is_unidirectional ||
-				    lws_quic_stream_peer_half_over(wsi))
-					lws_quic_stream_close_later(wsi, 0);
-			}
-		}
+		if (level == LWS_QUIC_LEVEL_APP)
+			lws_quic_dbg_1rtt_account(qn, f, "datagram-write");
+		lws_quic_frame_pend(qn, level, f);
+		lws_callback_on_writable(wsi);
 
-		if (!wsi->quic.qs) {
-			lwsl_wsi_err(wsi, "QUIC: Cannot send stream data without a quic stream structure!");
-			lws_free(f);
-			return -1;
-		}
-		f->stream_id = wsi->quic.qs->stream_id;
-		f->offset = wsi->quic.qs->tx_offset;
-		wsi->quic.qs->tx_offset += len;
-
-#if defined(LWS_WITH_SYS_FAULT_INJECTION)
-		if (!f->offset && !wsi->quic.qs->fi_replay &&
-		    lws_fi(&wsi->fic, "quic_stream_replay")) {
-			struct lws_quic_tx_frame *r = lws_malloc(sizeof(*f) + len,
-							 "quic fi replay");
-
-			if (r) {
-				memcpy(r, f, sizeof(*f) + len);
-				r->data = (uint8_t *)&r[1];
-				wsi->quic.qs->fi_replay = r;
-			}
-		}
-#endif
-
-		/* Deduct credit here so current_max calculations work correctly */
-		wsi->txc.tx_cr -= (int)len;
-		if (nwsi) {
-			nwsi->txc.tx_cr -= (int)len;
-			qn->tx_conn_offset += len;
-		}
+		return (int)len;
 	}
 
-	wsi->quic.tx_blocked_sent = 0;
-	if (nwsi && nwsi != wsi)
-		nwsi->quic.tx_blocked_sent = 0;
-
-	/* Stream frames usually go in Application level, but check for 0-RTT */
-	int tx_level = LWS_QUIC_LEVEL_APP;
-	if (!qn->is_server && !qn->handshake_done &&
-	    qn->early_data_status == LWS_0RTT_STATUS_ATTEMPTED &&
-	    wsi->quic.qs && wsi->quic.qs->opted_into_early_data) {
-		tx_level = LWS_QUIC_LEVEL_EARLY;
+	if (!wsi->quic.qs) {
+		lwsl_wsi_err(wsi, "QUIC: Cannot send stream data without a quic stream structure!");
+		lws_free(f);
+		return -1;
 	}
 
-	if (tx_level == LWS_QUIC_LEVEL_APP)
-		lws_quic_dbg_1rtt_account(qn, f, "stream-write");
-	if ((f->type & 0xf8) == LWS_QUIC_FT_STREAM)
-		lws_dll2_add_tail(&f->stream_list, &wsi->quic.qs->tx_frames);
-	lws_quic_frame_pend(qn, tx_level, f);
+	f->type = LWS_QUIC_FT_STREAM | 0x02 | 0x04; /* STREAM | OFF | LEN */
+	if (((*wp) & LWS_WRITE_H2_STREAM_END) ||
+	    ((*wp) & 0x1f) == LWS_WRITE_HTTP_FINAL) {
+		f->type |= 0x01; /* FIN */
+		wsi->quic.qs->sent_fin = 1;
+	}
+	f->stream_id = wsi->quic.qs->stream_id;
 
-	/* Wake up the event loop to send the packet */
-	lws_callback_on_writable(wsi);
+	lws_dll2_add_tail(&f->stream_list, &wsi->quic.qs->tx_frames);
+	lws_dll2_add_tail(&f->list, &wsi->quic.qs->tx_held);
+	lws_quic_stream_tx_release(nwsi ? nwsi : wsi, wsi);
 
 	return (int)len;
 }
@@ -7136,7 +7234,7 @@ lws_quic_reset_budget_spend(struct lws *nwsi, struct lws *child)
 	 */
 	if (!qn || !qs || !qn->is_server || !nwsi->h3.h3n || qn->is_closing ||
 	    lwsi_close_started(nwsi) || (qs->stream_id & 3) ||
-	    qs->sent_fin || qs->reset_counted)
+	    lws_quic_stream_fin_out(qs) || qs->reset_counted)
 		return 0;
 
 	qs->reset_counted = 1;
@@ -7278,7 +7376,8 @@ lws_quic_stream_cleanup(struct lws *wsi)
 		 * Work out which stream directions are still incomplete at
 		 * close, so we can do the right thing per direction:
 		 *
-		 *  tx_reset:  our own sending side never completed.  We must
+		 *  tx_reset:  our own sending side never completed, or the
+		 *             peer gave no credit for the end of it.  We must
 		 *             abandon it with RESET_STREAM, and drop anything
 		 *             of ours still queued or in flight for it.
 		 *  stop_peer: the peer's sending side never completed, and we
@@ -7298,10 +7397,11 @@ lws_quic_stream_cleanup(struct lws *wsi)
 		if (is_unidirectional) {
 			/* only one side is the sender on a unidi stream */
 			we_are_sender = is_remote_initiated ? 0 : 1;
-			tx_reset  = we_are_sender && !wsi->quic.qs->sent_fin;
+			tx_reset  = we_are_sender &&
+				    !lws_quic_stream_fin_out(wsi->quic.qs);
 			stop_peer = !we_are_sender && !wsi->quic.qs->fin_received;
 		} else {
-			tx_reset  = !wsi->quic.qs->sent_fin;
+			tx_reset  = !lws_quic_stream_fin_out(wsi->quic.qs);
 			stop_peer = !wsi->quic.qs->fin_received;
 		}
 
@@ -7428,6 +7528,13 @@ lws_quic_stream_cleanup(struct lws *wsi)
 			lws_quic_frame_free(qn, f);
 		}
 	}
+
+	/* what the peer gave no credit for never goes */
+	lws_dll2_remove(&wsi->quic.tx_held_list);
+	while (wsi->quic.qs->tx_held.head)
+		lws_quic_frame_free(qn, lws_container_of(
+				wsi->quic.qs->tx_held.head,
+				struct lws_quic_tx_frame, list));
 
 	/* what is left goes on without the stream */
 	while (wsi->quic.qs->tx_frames.head)
@@ -7856,6 +7963,15 @@ lws_quic_netconn_destroy(struct lws_quic_netconn **pqn)
 		lws_free(lws_container_of(d, struct lws_quic_early_pkt, list));
 	} lws_end_foreach_dll_safe(d, d1);
 
+	while (qn->early_limits.head) {
+		struct lws_quic_early_limit *el = lws_container_of(
+				qn->early_limits.head,
+				struct lws_quic_early_limit, list);
+
+		lws_dll2_remove(&el->list);
+		lws_free(el);
+	}
+
 	if (qn->cc_state)
 		lws_free_set_NULL(qn->cc_state);
 
@@ -8154,8 +8270,13 @@ rops_tx_credit_quic(struct lws *wsi, char peer_to_us, int add)
 		 * the peer: the peer may have granted more than int32 holds
 		 */
 		wsi->txc.tx_cr = lws_txc_cr_add(wsi->txc.tx_cr, add);
-		if (add > 0)
+		if (add > 0) {
 			wsi->quic.tx_blocked_sent = 0;
+			if (wsi == nwsi)
+				lws_quic_conn_tx_release(nwsi);
+			else if (wsi->quic.qs)
+				lws_quic_stream_tx_release(nwsi, wsi);
+		}
 
 		/* Unblock if blocked */
 		if (wsi->txc.tx_cr > 0) {

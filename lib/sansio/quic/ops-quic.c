@@ -1239,6 +1239,26 @@ lws_quic_stream_close_later(struct lws *wsi, int abandon)
 }
 
 /*
+ * We finish our half of the stream: has the peer finished with its own?  A
+ * client still wants what is missing of an answer that began before the upload
+ * ended: its FIN can come ahead of the rest, and all of it can wait for qpack.
+ * lws_quic_rx_fin_h3() or lws_quic_rx_fin_raw() close the stream after that.
+ */
+static int
+lws_quic_stream_peer_half_over(struct lws *wsi)
+{
+	if (!lwsi_role_client(wsi))
+		return wsi->quic.qs->fin_received;
+
+#if defined(LWS_ROLE_H3)
+	if (!lws_dll2_is_detached(&wsi->h3.qpack_blocked))
+		return 0;
+#endif
+
+	return wsi->quic.qs->fin_delivered;
+}
+
+/*
  * The pass is over: close the streams that asked for it meanwhile.  Closing
  * one may have the user close others of them, or ask for more to be closed,
  * which waits for the next pass.
@@ -6751,7 +6771,8 @@ rops_write_role_protocol_quic(struct lws *wsi, unsigned char *buf, size_t len,
 			f->type |= 0x01; /* FIN */
 			if (wsi->quic.qs) {
 				wsi->quic.qs->sent_fin = 1;
-				if (wsi->quic.qs->is_unidirectional || wsi->quic.qs->fin_received)
+				if (wsi->quic.qs->is_unidirectional ||
+				    lws_quic_stream_peer_half_over(wsi))
 					lws_quic_stream_close_later(wsi, 0);
 			}
 		}

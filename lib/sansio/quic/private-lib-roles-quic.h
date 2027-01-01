@@ -1237,7 +1237,10 @@ lws_quic_stream_close_later(struct lws *wsi, int abandon);
  * still comes of the answer: it took it for malformed, and ended the
  * connection with every other request on it.  So it is dropped.  What it took
  * of the connection's window is given back as the stream goes, see
- * lws_quic_stream_cleanup()
+ * lws_quic_stream_cleanup().
+ *
+ * So nothing may close a stream this way while the app still wants the rest of
+ * an answer, see lws_quic_stream_peer_half_over()
  */
 #define lws_quic_stream_rx_over(_w) (lwsi_role_client(_w) && \
 				     lwsi_close(_w) == LCS_FLUSHING_BEFORE_CLOSE)

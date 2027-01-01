@@ -160,6 +160,161 @@ lws_ws_hangup_counts_from(struct lws *wsi, lws_usec_t since)
 }
 
 /*
+ * Much of what we sent may be in the kernel, where lws doesn't hear if the peer
+ * takes it.  So while there is some, look every second how much the peer has
+ * acknowledged, and keep when that grew last.
+ *
+ * The peer answers a PING or CLOSE once it has all that was sent before it,
+ * and on a slow link that takes longer than there is for the answer.  While
+ * some of what is ahead of the one we wait for is on its way, the time counts
+ * from when the peer took some of it last.  What comes behind doesn't matter:
+ * that the peer's system still takes it says little about the peer.
+ *
+ * Once its system has all that is ahead, a peer that was slow to take it may
+ * still have much of it to read there, which nothing tells us about.  It does
+ * not read that slower than the rest, but its system took the rest faster than
+ * it read, as the buffer there grew meanwhile.  So what is left can take much
+ * longer than it has been behind with what we sent, more than twice as long was
+ * seen: give it three times that, within reason, and no less than the usual
+ * time.  That is also for a PING that finds nothing ahead of it any more.
+ */
+#define LWS_WS_TX_LOOK_US	LWS_US_PER_SEC
+#define LWS_WS_TX_READING_TIMES	3
+#define LWS_WS_TX_READING_US	(120 * LWS_US_PER_SEC)
+/* one that has all we sent by the next look may seem to be behind for two */
+#define LWS_WS_TX_SLOW_US	((5 * LWS_WS_TX_LOOK_US) / 2)
+
+static void
+lws_ws_close_ack_wait(struct lws *wsi)
+{
+	int secs = (int)wsi->a.context->timeout_secs, reading = 0;
+
+	if (wsi->ws->close_wait_tx)
+		reading = (int)((wsi->ws->us_tx_reading - lws_wsi_now(wsi)) /
+							LWS_US_PER_SEC);
+
+	lws_set_timeout(wsi, PENDING_TIMEOUT_CLOSE_ACK,
+			reading > secs ? reading : secs);
+}
+
+/*
+ * The hangup is no sooner than its time after the peer took some of what is
+ * ahead of the PING last, or, if it was slow, after its system had it all
+ */
+static void
+lws_ws_hangup_counts_from_tx(struct lws *wsi, int ahead)
+{
+	lws_ws_hangup_counts_from(wsi, ahead ? wsi->ws->us_tx_acked :
+					       wsi->ws->us_tx_slow);
+	lws_ws_hangup_counts_from(wsi, wsi->ws->us_tx_reading -
+		(lws_usec_t)wsi->retry_policy->secs_since_valid_hangup *
+							LWS_US_PER_SEC);
+}
+
+void
+lws_ws_close_wait(struct lws *wsi, int what)
+{
+	assert(lwsi_role_ws(wsi));
+
+	wsi->ws->close_wait_tx = !!(what & LWS_WS_CLOSE_WAIT_TX);
+	wsi->ws->close_wait_rx = !!(what & LWS_WS_CLOSE_WAIT_RX);
+}
+
+/*
+ * Returns -1 if there is no way to tell, 1 if the peer took some of what is
+ * ahead of the last PING or CLOSE since we looked last, or 0
+ */
+static int
+lws_ws_tx_look(struct lws *wsi, uint64_t *sent)
+{
+	struct _lws_websocket_related *ws = wsi->ws;
+	lws_usec_t now = lws_wsi_now(wsi), behind, reading;
+	uint64_t acked;
+	int took = 0;
+
+	if (lws_io_tx_acked(wsi, sent, &acked))
+		return -1;
+
+	/* on Windows a retransmission may make it less for a time */
+	if (acked > ws->tx_acked) {
+		took = ws->tx_acked < ws->tx_ahead;
+		ws->tx_acked = acked;
+		ws->us_tx_acked = now;
+	}
+
+	if (ws->tx_acked >= ws->tx_looked ||
+	    (took && ws->tx_acked >= ws->tx_ahead)) {
+		/*
+		 * Its system has all that was there when we looked last, or
+		 * that is ahead of what we wait for
+		 */
+		behind = now - ws->us_tx_keeps_up;
+		if (behind > LWS_WS_TX_SLOW_US)
+			ws->us_tx_slow = now;
+		reading = behind * LWS_WS_TX_READING_TIMES;
+		if (reading > LWS_WS_TX_READING_US)
+			reading = LWS_WS_TX_READING_US;
+		if (now + reading > ws->us_tx_reading)
+			ws->us_tx_reading = now + reading;
+		ws->us_tx_keeps_up = now;
+	}
+	ws->tx_looked = *sent;
+
+	return took;
+}
+
+static void
+lws_ws_tx_look_cb(lws_sorted_usec_list_t *sul)
+{
+	struct lws *wsi = lws_container_of(sul, struct lws, sul_ws_tx_look);
+	uint64_t sent;
+
+	if (!wsi->ws)
+		return;
+
+	switch (lws_ws_tx_look(wsi, &sent)) {
+	case -1:
+		return;
+	case 1:
+		if (lwsi_close(wsi) == LCS_AWAITING_CLOSE_ACK) {
+			if (wsi->ws->close_wait_tx)
+				lws_ws_close_ack_wait(wsi);
+			break;
+		}
+		if (wsi->validity_hup &&
+		    !lws_dll2_is_detached(&wsi->sul_validity.list))
+			lws_ws_hangup_counts_from_tx(wsi, 1);
+		break;
+	}
+
+	if (wsi->ws->tx_acked < sent)
+		lws_sul_schedule(wsi->a.context, wsi->tsi, sul,
+				 lws_ws_tx_look_cb, LWS_WS_TX_LOOK_US);
+}
+
+/* a PING or CLOSE is next to go, returns nonzero if there is some ahead of it */
+static int
+lws_ws_tx_mark_ahead(struct lws *wsi)
+{
+	uint64_t sent;
+
+	/* one over h2 or h3 shares the socket with other streams */
+	if (wsi->mux_substream)
+		return 0;
+
+	if (lws_dll2_is_detached(&wsi->sul_ws_tx_look.list))
+		/* there was nothing to look for */
+		wsi->ws->us_tx_keeps_up = lws_wsi_now(wsi);
+
+	if (lws_ws_tx_look(wsi, &sent) < 0)
+		return 0;
+
+	wsi->ws->tx_ahead = sent;
+
+	return wsi->ws->tx_acked < sent;
+}
+
+/*
  * Our validity ping waits behind all that was sent before it, and on a slow
  * link that takes longer than the hangup allows, though the peer is there and
  * takes what we send.  A full socket only gets room when the peer took
@@ -194,6 +349,13 @@ lws_ws_tx_room(struct lws *wsi)
 		return;
 
 	wsi->ws->us_tx_room = lws_wsi_now(wsi);
+
+	/* something is about to be sent, most likely */
+	if (lws_dll2_is_detached(&wsi->sul_ws_tx_look.list)) {
+		wsi->ws->us_tx_keeps_up = wsi->ws->us_tx_room;
+		lws_sul_schedule(wsi->a.context, wsi->tsi, &wsi->sul_ws_tx_look,
+				 lws_ws_tx_look_cb, LWS_WS_TX_LOOK_US);
+	}
 
 	if (!wsi->ws->ping_awaits_room)
 		return;
@@ -1435,8 +1597,13 @@ rops_rx_ws(struct lws *wsi, const uint8_t *buf, size_t len, int from_transport,
 		 * if it hears nothing, however much it sends itself.
 		 */
 		wsi->ws->us_rx = lws_wsi_now(wsi);
-		if (wsi->validity_hup)
-			lws_validity_confirmed(wsi);
+		if (lwsi_close(wsi) != LCS_AWAITING_CLOSE_ACK) {
+			if (wsi->validity_hup)
+				lws_validity_confirmed(wsi);
+		} else
+			/* its answer to our CLOSE waits behind the same */
+			if (wsi->ws->close_wait_rx)
+				lws_ws_close_ack_wait(wsi);
 	}
 
 	{
@@ -1653,14 +1820,16 @@ rops_handle_POLLOUT_ws(struct lws *wsi)
 		lwsl_debug("sending close packet\n");
 		lwsl_hexdump_debug(&wsi->ws->ping_payload_buf[LWS_PRE],
 				   wsi->ws->close_in_ping_buffer_len);
+		lws_ws_tx_mark_ahead(wsi);
 		n = lws_write(wsi, &wsi->ws->ping_payload_buf[LWS_PRE],
 			      wsi->ws->close_in_ping_buffer_len,
 			      LWS_WRITE_CLOSE);
 		if (n >= 0) {
 			/* we initiated it: wait for his ack */
 			lws_wsi_event(wsi, LWS_WSIEV_WS_CLOSE_SENT);
-			lws_set_timeout(wsi, PENDING_TIMEOUT_CLOSE_ACK,
-					(int)wsi->a.context->timeout_secs);
+			lws_ws_close_ack_wait(wsi);
+			/* it is all we wait for now, the PONG doesn't matter */
+			lws_sul_cancel(&wsi->sul_validity);
 			/*
 			 * His ack is all that is left to read, whatever rx
 			 * flow control the app had on: the rx policy stopped
@@ -2561,10 +2730,16 @@ rops_issue_keepalive_ws(struct lws *wsi, int isvalid)
 
 
 	if (isvalid) {
+		/* its CLOSE is all we wait for now, however late a PONG is */
+		if (!wsi->mux_substream &&
+		    lwsi_close(wsi) == LCS_AWAITING_CLOSE_ACK)
+			return 0;
+
 		lwsl_wsi_info(wsi, "confirming validity");
 		_lws_validity_confirmed_role(wsi);
 	} else {
 		lws_ws_hangup_counts_from(wsi, wsi->ws->us_rx);
+		lws_ws_hangup_counts_from_tx(wsi, lws_ws_tx_mark_ahead(wsi));
 
 		/*
 		 * Once a close has begun, the CLOSE we send (ours, or our

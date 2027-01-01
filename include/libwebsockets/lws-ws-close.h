@@ -146,4 +146,37 @@ lws_close_reason(struct lws *wsi, enum lws_close_status status,
 LWS_VISIBLE LWS_EXTERN void
 lws_ws_hold_close_answer(struct lws *wsi, int hold);
 
+/* what lws_ws_close_wait() can take as a sign that the peer is still busy */
+enum lws_ws_close_wait_flags {
+	LWS_WS_CLOSE_WAIT_TX		= (1 << 0),
+	/**< it takes some of what was sent before our Close */
+	LWS_WS_CLOSE_WAIT_RX		= (1 << 1),
+	/**< it sends something */
+};
+
+/**
+ * lws_ws_close_wait - Give a busy peer more time to answer our Close
+ *
+ * After it has sent your Close packet, lws waits for the peer's answer for the
+ * context's timeout_secs, then it drops the connection.  A peer on a slow link
+ * may need longer than that until it reads the Close, or until it has sent what
+ * goes before its answer.  Call this just before you return nonzero from the
+ * callback to close the connection, and the time starts again with each sign
+ * in \p what that it is busy.  Once a peer that was slow has taken everything,
+ * it may still have to read what its own system holds: with
+ * LWS_WS_CLOSE_WAIT_TX, it gets three times as long as it has been behind for
+ * that, but no more than two minutes.  How much the peer has taken is only known
+ * on linux, macos, and windows 10 1703 or later, with tls only for mbedtls, and
+ * not for a connection over h2 or h3.
+ *
+ * A close that lws starts by itself, eg, since the peer broke the protocol, is
+ * never put off like this, unless you called this before.
+ *
+ * \param wsi:	The websocket connection that you are about to close
+ * \param what:	LWS_WS_CLOSE_WAIT_... flags.  With LWS_WS_CLOSE_WAIT_RX, a peer
+ *		that goes on sending can keep the connection as long as it likes
+ */
+LWS_VISIBLE LWS_EXTERN void
+lws_ws_close_wait(struct lws *wsi, int what);
+
 ///@}

@@ -139,6 +139,8 @@ struct _lws_websocket_related {
 	unsigned int first_fragment:1;
 	unsigned int close_no_status:1; /* the close we send is empty */
 	unsigned int hold_close_answer:1; /* the app sends more before it */
+	unsigned int close_wait_tx:1; /* lws_ws_close_wait() */
+	unsigned int close_wait_rx:1;
 	unsigned int ping_awaits_room:1; /* the socket was full after a validity
 					  * ping was due */
 #if !defined(LWS_WITHOUT_EXTENSIONS)
@@ -152,6 +154,13 @@ struct _lws_websocket_related {
 
 	lws_usec_t us_tx_room; /* when the socket last took more */
 	lws_usec_t us_rx; /* when something last came from the peer */
+	lws_usec_t us_tx_acked; /* when tx_acked was seen to grow last */
+	lws_usec_t us_tx_keeps_up; /* when it last had all of tx_looked... */
+	lws_usec_t us_tx_reading; /* ... and until when it may read that */
+	lws_usec_t us_tx_slow; /* the last of these times after it was slow */
+	uint64_t tx_acked; /* the most bytes the peer was seen to have */
+	uint64_t tx_ahead; /* the last PING or CLOSE went behind so many */
+	uint64_t tx_looked; /* so many had been sent when we looked last */
 	size_t rx_packet_length;
 	uint32_t rx_ubuf_head;
 	uint32_t rx_ubuf_alloc;

@@ -25,6 +25,35 @@
  *    when the hangup is due, which says nothing about the client.  The messages
  *    are big enough for lws to send them in two parts.
  *
+ *  - "tail" is sent less than its socket holds, all at once, and takes longer
+ *    than the hangup time to read it.  The server only learns from the kernel
+ *    that it does.
+ *
+ *  - "bursts" is sent the same, and reads a lot of it every 3s.  Between the PING
+ *    and the hangup, it would be 2s later, it takes nothing: that it did shortly
+ *    before the PING has to count.
+ *
+ *  - "caught-up" is slow at first, but its system has it all before the PING.  It
+ *    reads the last bit, and so the PING, only after the hangup time is over since
+ *    the connection began, but not since its system had it all.  This one is on a
+ *    vhost with longer times, or it could not be slow for long enough before.
+ *
+ *  - "dozing" does the same, but it never reads that last bit: it must be hung
+ *    up on.
+ *
+ *  - "closing" gets some, then after the PING the rest and a CLOSE.  It reads
+ *    the CLOSE much later than .timeout_secs, and has to get to answer it.  The
+ *    validity check must not end that either, also not after the late PONG.
+ *    Before the last bit, that its system has by then, it rests for longer than
+ *    .timeout_secs, too.
+ *
+ *  - "deserted" does too, but it stops reading: that must end the wait.
+ *
+ *  - "mute" stops before that last bit: the wait for it has to end as well.
+ *
+ *  - "plain" goes on reading, but the server closes without asking to wait for
+ *    that with lws_ws_close_wait(): it has .timeout_secs from the CLOSE.
+ *
  * Other clients send to the server, which reads:
  *
  *  - "upload" sends as much as its socket takes, and the server reads that
@@ -45,6 +74,9 @@
 
 #define PING_SECS	2
 #define HANGUP_SECS	4
+/* for "caught-up" and "dozing" */
+#define LATE_PING_SECS	5
+#define LATE_HANGUP_SECS 8
 /* lws tries for so long to flush before it closes a full connection */
 #define FLUSH_SECS	5
 
@@ -54,6 +86,33 @@
 #define SLOW_READS	(6 * 1024 * 1024)	/* 12s */
 #define STOP_AFTER	(2 * 1024 * 1024)
 
+/* a socket on localhost takes this at once on Linux, elsewhere a part waits */
+#define TAIL		(1536 * 1024)		/* 11s */
+#define TAIL_TICK_US	(50 * LWS_US_PER_MS)
+#define TAIL_TICK_BYTES	(4 * 1024)		/* 0.14MB/s with what is under way */
+
+/* "bursts": first at BURST_FIRST_US, then every BURST_US */
+#define BURST_FIRST_US	(1500 * LWS_US_PER_MS)
+#define BURST_US	(3 * LWS_US_PER_SEC)
+#define BURST_BYTES	(512 * 1024)
+
+/* "caught-up": all but the last bit at LATE_FIRST_US, that LATE_US later */
+#define LATE_FIRST_US	(3700 * LWS_US_PER_MS)
+#define LATE_US		(6500 * LWS_US_PER_MS)
+/* fits into the buffer of the client's socket */
+#define LAST		(32 * 1024)
+
+/* what the server sends at once before it closes, the rest comes later */
+#define CLOSE_FIRST	(1024 * 1024)
+#define CLOSE_LATER_US	(2500 * LWS_US_PER_MS)
+#define CLOSE_TAIL	(2 * 1024 * 1024)	/* 15s */
+#define CLOSE_REST_US	(5 * LWS_US_PER_SEC)
+
+/* how long the server waits for the answer to its CLOSE */
+#define CLOSE_SECS	2
+
+enum { STAYS, CLOSES_PATIENTLY, CLOSES_PLAINLY };
+
 static const struct leg {
 	const char	*name;
 	size_t		msg;		/* bytes in each message */
@@ -62,17 +121,44 @@ static const struct leg {
 	int		survives;
 	int		upload;		/* the client sends, the server reads */
 	int		mute;		/* the client answers no PING */
+	size_t		tail;		/* it is sent no more than this... */
+	int		closes;		/* ... then the server does this */
+	int		bursts;
+	int		late;		/* on the vhost with longer times */
 } legs[] = {
-	{ "big",	512 * 1024,	SLOW_READS,	{ 0, 0 }, 1, 0, 0 },
-	{ "small",	1024,		SLOW_READS,	{ 0, 0 }, 1, 0, 0 },
-	{ "stopped",	512 * 1024,	STOP_AFTER,	{ 0, 0 }, 0, 0, 0 },
+	{ "big",	512 * 1024,	SLOW_READS,	{ 0, 0 }, 1, 0, 0,
+		0, STAYS, 0, 0 },
+	{ "small",	1024,		SLOW_READS,	{ 0, 0 }, 1, 0, 0,
+		0, STAYS, 0, 0 },
+	{ "stopped",	512 * 1024,	STOP_AFTER,	{ 0, 0 }, 0, 0, 0,
+		0, STAYS, 0, 0 },
 	{ "gone",	20 * 1024,	0,
-		{ 200 * LWS_US_PER_MS, 200 * LWS_US_PER_MS }, 0, 0, 0 },
-	{ "upload",	512 * 1024,	SLOW_READS,	{ 0, 0 }, 1, 1, 0 },
+		{ 200 * LWS_US_PER_MS, 200 * LWS_US_PER_MS }, 0, 0, 0,
+		0, STAYS, 0, 0 },
+	{ "tail",	512 * 1024,	TAIL,		{ 0, 0 }, 1, 0, 0,
+		TAIL, STAYS, 0, 0 },
+	{ "bursts",	512 * 1024,	TAIL,		{ 0, 0 }, 1, 0, 0,
+		TAIL, STAYS, 1, 0 },
+	{ "caught-up",	512 * 1024,	TAIL,		{ 0, 0 }, 1, 0, 0,
+		TAIL, STAYS, 0, 1 },
+	{ "dozing",	512 * 1024,	TAIL - LAST,	{ 0, 0 }, 0, 0, 0,
+		TAIL, STAYS, 0, 1 },
+	{ "closing",	512 * 1024,	CLOSE_TAIL,	{ 0, 0 }, 1, 0, 0,
+		CLOSE_TAIL, CLOSES_PATIENTLY, 0, 0 },
+	{ "deserted",	512 * 1024,	CLOSE_FIRST,	{ 0, 0 }, 0, 0, 0,
+		CLOSE_TAIL, CLOSES_PATIENTLY, 0, 0 },
+	{ "mute",	512 * 1024,	CLOSE_TAIL - LAST, { 0, 0 }, 0, 0, 0,
+		CLOSE_TAIL, CLOSES_PATIENTLY, 0, 0 },
+	{ "plain",	512 * 1024,	CLOSE_TAIL,	{ 0, 0 }, 0, 0, 0,
+		CLOSE_TAIL, CLOSES_PLAINLY, 0, 0 },
+	{ "upload",	512 * 1024,	SLOW_READS,	{ 0, 0 }, 1, 1, 0,
+		0, STAYS, 0, 0 },
 	{ "sparse",	100,		6 * 100,
-		{ 1500 * LWS_US_PER_MS, 3200 * LWS_US_PER_MS }, 1, 1, 1 },
+		{ 1500 * LWS_US_PER_MS, 3200 * LWS_US_PER_MS }, 1, 1, 1,
+		0, STAYS, 0, 0 },
 	{ "silent",	100,		15 * 100,
-		{ 200 * LWS_US_PER_MS, 200 * LWS_US_PER_MS }, 0, 1, 1 },
+		{ 200 * LWS_US_PER_MS, 200 * LWS_US_PER_MS }, 0, 1, 1,
+		0, STAYS, 0, 0 },
 };
 
 static struct conn {
@@ -82,6 +168,8 @@ static struct conn {
 	lws_sorted_usec_list_t	sul_send;
 	struct lws		*wsi_tx;
 	int			due;		/* a message is to go */
+	int			paused;		/* before the rest and CLOSE */
+	int			rested;		/* before the last bit */
 	size_t			sent;
 	size_t			progress;
 
@@ -90,7 +178,8 @@ static struct conn {
 	struct lws		*wsi_rx;
 	size_t			got;
 	size_t			tick_got;
-	lws_usec_t		us_last;	/* when it took something last */
+	lws_usec_t		us_last;	/* when it took something last, or
+						 * when a "plain" one was closed */
 
 	/* the server's end */
 	lws_usec_t		us_closed;
@@ -102,6 +191,9 @@ static struct conn {
 static const lws_retry_bo_t policy_srv = {
 	.secs_since_valid_ping		= PING_SECS,
 	.secs_since_valid_hangup	= HANGUP_SECS,
+}, policy_late = {
+	.secs_since_valid_ping		= LATE_PING_SECS,
+	.secs_since_valid_hangup	= LATE_HANGUP_SECS,
 }, policy_cli = {
 	/* the client isn't to end anything here */
 	.secs_since_valid_ping		= 1000,
@@ -178,6 +270,26 @@ send_one(struct conn *c, struct lws *wsi)
 	if (!c->due || wsi != c->wsi_tx)
 		return 0;
 
+	if (c->leg->closes && c->sent == CLOSE_FIRST && !c->paused) {
+		c->paused = 1;
+		c->due = 0;
+		lws_sul_schedule(context, 0, &c->sul_send, sul_send_cb,
+				 CLOSE_LATER_US);
+		return 0;
+	}
+
+	if (c->leg->tail && c->sent >= c->leg->tail) {
+		c->due = 0;
+		if (!c->leg->closes)
+			return 0;
+		if (c->leg->closes == CLOSES_PATIENTLY)
+			lws_ws_close_wait(wsi, LWS_WS_CLOSE_WAIT_TX);
+		else
+			c->us_last = lws_now_usecs();
+		lws_close_reason(wsi, LWS_CLOSE_STATUS_NORMAL, NULL, 0);
+		return -1;
+	}
+
 	if (lws_write(wsi, &buf[LWS_PRE], c->leg->msg, LWS_WRITE_BINARY) <
 							(int)c->leg->msg)
 		return -1;
@@ -203,9 +315,25 @@ sul_read_cb(lws_sorted_usec_list_t *sul)
 	if (!c->wsi_rx || c->got >= c->leg->reads)
 		return;
 
+	if (c->leg->closes == CLOSES_PATIENTLY && !c->rested &&
+	    c->got >= CLOSE_TAIL - LAST) {
+		c->rested = 1;
+		lws_sul_schedule(context, 0, &c->sul_read, sul_read_cb,
+				 CLOSE_REST_US);
+		return;
+	}
+
 	c->tick_got = 0;
 	lws_rx_flow_control(c->wsi_rx, 1);
-	lws_sul_schedule(context, 0, &c->sul_read, sul_read_cb, TICK_US);
+	if (c->leg->late) {
+		lws_sul_schedule(context, 0, &c->sul_read, sul_read_cb, LATE_US);
+		return;
+	}
+	lws_sul_schedule(context, 0, &c->sul_read, sul_read_cb,
+			 c->leg->bursts ? BURST_US :
+			 /* the wait for "mute" depends on how slow it was */
+			 c->leg->tail && c->leg->reads != CLOSE_TAIL - LAST ?
+						TAIL_TICK_US : TICK_US);
 }
 
 static void
@@ -213,15 +341,32 @@ received(struct conn *c, struct lws *wsi, size_t len)
 {
 	c->got += len;
 	c->tick_got += len;
-	c->us_last = lws_now_usecs();
+	if (c->leg->closes != CLOSES_PLAINLY)
+		c->us_last = lws_now_usecs();
 
 	/* a server goes on reading, to find that nothing more comes */
-	if (c->tick_got >= TICK_BYTES ||
+	if (c->tick_got >= (size_t)(c->leg->late ? TAIL - LAST :
+				    c->leg->bursts ? BURST_BYTES :
+				    c->leg->tail ? TAIL_TICK_BYTES :
+						   TICK_BYTES) ||
 	    (!c->leg->upload && c->got >= c->leg->reads))
 		lws_rx_flow_control(wsi, 0);
 
-	if (c->leg->survives && c->got >= c->leg->reads)
-		leg_done(c, !c->leg->upload && c->leg->msg > sizeof(buf) / 2 &&
+	if (c->leg->closes && c->leg->survives) {
+		/* it is done when it has read the CLOSE as well */
+		if (c->got >= c->leg->reads)
+			lws_rx_flow_control(wsi, 1);
+		return;
+	}
+
+	if (!c->leg->survives || c->got < c->leg->reads)
+		return;
+
+	/* a hangup starts with a CLOSE, and the reader may get all before it */
+	lws_wsi_close_cause(c->leg->upload ? c->wsi_rx : c->wsi_tx, c->cause,
+			    sizeof(c->cause));
+	leg_done(c, c->cause[0] ? "being hung up on" :
+		    !c->leg->upload && c->leg->msg > sizeof(buf) / 2 &&
 			    !c->progress ? "no progress reported" : NULL);
 }
 
@@ -229,6 +374,7 @@ static void
 server_closed(struct conn *c)
 {
 	lws_usec_t quiet;
+	int most;
 
 	c->us_closed = lws_now_usecs();
 	if (c->leg->upload) {
@@ -240,14 +386,15 @@ server_closed(struct conn *c)
 	}
 
 	if (c->leg->survives) {
-		if (c->got < c->leg->reads)
+		if (c->got < c->leg->reads || c->leg->closes)
 			leg_done(c, c->leg->upload ?
 					"hung up on though it was sending" :
 					"hung up on though it was reading");
 		return;
 	}
 
-	if (!strstr(c->cause, "validity")) {
+	/* the cause of one that the server closes is that */
+	if (!c->leg->closes && !strstr(c->cause, "validity")) {
 		leg_done(c, "ended by something else");
 		return;
 	}
@@ -258,11 +405,19 @@ server_closed(struct conn *c)
 	 * machine, soon after
 	 */
 	quiet = c->us_closed - c->us_last;
-	if (quiet < (HANGUP_SECS - 1) * LWS_US_PER_SEC)
+	most = PING_SECS + HANGUP_SECS + FLUSH_SECS;
+	if (c->leg->late)
+		most = LATE_HANGUP_SECS + 2 + CLOSE_SECS;
+	if (c->leg->closes)
+		most = CLOSE_SECS;
+	if (c->leg->reads == CLOSE_TAIL - LAST)
+		/* three times as long as it took the rest, 6s */
+		most = 24;
+	if (quiet < ((c->leg->closes ? CLOSE_SECS : HANGUP_SECS) - 1) *
+							LWS_US_PER_SEC)
 		leg_done(c, "hung up on too early");
 	else
-		if (quiet > (PING_SECS + HANGUP_SECS + FLUSH_SECS + 3) *
-							LWS_US_PER_SEC)
+		if (quiet > (most + 3) * LWS_US_PER_SEC)
 			leg_done(c, "hung up on too late");
 		else
 			leg_done(c, NULL);
@@ -279,7 +434,7 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 	case LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION:
 		if (lws_hdr_copy(wsi, uri, sizeof(uri), WSI_TOKEN_GET_URI) != 2)
 			return -1;
-		*pc = &conns[(uri[1] - '0') % (int)LWS_ARRAY_SIZE(conns)];
+		*pc = &conns[(uri[1] - 'a') % (int)LWS_ARRAY_SIZE(conns)];
 		break;
 
 	case LWS_CALLBACK_ESTABLISHED:
@@ -305,6 +460,12 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 		if (!len)
 			bad = 1;
 		c->progress += len;
+		break;
+
+	case LWS_CALLBACK_WS_PEER_CLOSE_ACK:
+		if (c->leg->survives)
+			leg_done(c, c->got < c->leg->reads ? "answered early" :
+							     NULL);
 		break;
 
 	case LWS_CALLBACK_CLOSED:
@@ -336,7 +497,12 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 		}
 		c->wsi_rx = wsi;
 		lws_rx_flow_control(wsi, 0);
-		sul_read_cb(&c->sul_read);
+		if (c->leg->bursts || c->leg->late)
+			lws_sul_schedule(context, 0, &c->sul_read, sul_read_cb,
+					 c->leg->late ? LATE_FIRST_US :
+							BURST_FIRST_US);
+		else
+			sul_read_cb(&c->sul_read);
 		break;
 
 	case LWS_CALLBACK_CLIENT_WRITEABLE:
@@ -406,7 +572,7 @@ int main(int argc, const char **argv)
 
 	info.options = LWS_SERVER_OPTION_EXPLICIT_VHOSTS;
 	/* also how long a Close that nobody reads is waited on */
-	info.timeout_secs = 2;
+	info.timeout_secs = CLOSE_SECS;
 
 	context = lws_create_context(&info);
 	if (!context) {
@@ -420,6 +586,13 @@ int main(int argc, const char **argv)
 	info.retry_and_idle_policy = &policy_srv;
 	if (!lws_create_vhost(context, &info)) {
 		lwsl_err("Failed to create server vhost\n");
+		goto bail;
+	}
+
+	info.vhost_name = "late";
+	info.retry_and_idle_policy = &policy_late;
+	if (!lws_create_vhost(context, &info)) {
+		lwsl_err("Failed to create the second server vhost\n");
 		goto bail;
 	}
 
@@ -437,12 +610,14 @@ int main(int argc, const char **argv)
 		char path[3];
 
 		conns[m].leg = &legs[m];
-		lws_snprintf(path, sizeof(path), "/%d", (int)m);
+		lws_snprintf(path, sizeof(path), "/%c", (int)('a' + m));
 
 		memset(&i, 0, sizeof(i));
 		i.context = context;
 		i.vhost = vh;
-		i.address = i.host = i.origin = server;
+		i.address = i.origin = server;
+		/* picks the vhost */
+		i.host = legs[m].late ? "late" : "srv";
 		i.port = port;
 		i.path = path;
 		i.protocol = i.local_protocol_name = "validity";

@@ -3131,6 +3131,9 @@ __lws_wsi_remove_from_sul(struct lws *wsi)
 	lws_sul_cancel(&wsi->sul_timeout);
 	lws_sul_cancel(&wsi->sul_hrtimer);
 	lws_sul_cancel(&wsi->sul_validity);
+#if defined(LWS_ROLE_WS)
+	lws_sul_cancel(&wsi->sul_ws_tx_look);
+#endif
 	/*
 	 * The connect machine's timers are IO's: the close's quiesce and
 	 * release cancel them, before anything here can free the wsi

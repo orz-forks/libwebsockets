@@ -587,7 +587,10 @@ deal:
 			if (a->vhost->iface && (!a->info ||
 						!a->info->vh_listen_sockfd))
 				lws_vhost_listen_defer(a->vhost);
-			return 1;
+
+			return a->info && (a->info->options &
+				LWS_SERVER_OPTION_FAIL_UPON_UNABLE_TO_BIND) ?
+				-1 : 1;
 		}
 
 #if defined(WIN32) && defined(LWS_WITH_UNIX_SOCK)

@@ -17,6 +17,10 @@ The test lowers `RLIMIT_NOFILE` and uses up the fds, then:
    list there's no address for it: the vhost must either not come up, or
    listen on 127.0.0.1, never on 0.0.0.0.
 
+ - **refused**: creates a vhost with iface `127.0.0.1` with no fd free, so its
+   listen `socket()` fails.  With `LWS_SERVER_OPTION_FAIL_UPON_UNABLE_TO_BIND`,
+   `lws_create_vhost()` must return NULL.
+
  - **deferred**: creates a vhost with iface `127.0.0.1` with no fd free, so
    its listen `socket()` fails.  The platform's periodic check must retry it,
    and still retry it after the first retry's `socket()` fails as well (the

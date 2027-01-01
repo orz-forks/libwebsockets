@@ -20,6 +20,10 @@
  *    there's no address for it: the vhost must either not come up, or listen
  *    on 127.0.0.1, never on 0.0.0.0.
  *
+ *  - refused: iface "127.0.0.1" with no fd free at all, so its listen socket()
+ *    fails.  With LWS_SERVER_OPTION_FAIL_UPON_UNABLE_TO_BIND, the vhost must
+ *    not come up.
+ *
  *  - deferred: iface "127.0.0.1" with no fd free at all, so its listen
  *    socket() fails.  The vhost must be retried by the periodic check, and
  *    still be retried after its first retry's socket() fails too (by fault
@@ -167,6 +171,35 @@ ifb_case_one_free(struct lws_context_creation_info *info, const char *name,
 	return !!r;
 }
 
+/* with no fd free, a vhost that asked to fail then must not come up */
+
+static int
+ifb_case_refused(struct lws_context_creation_info *info)
+{
+	uint64_t options = info->options;
+	struct lws_vhost *vh;
+
+	lwsl_user("=== refused: iface 127.0.0.1 with no fd free ===\n");
+
+	info->vhost_name	= "refused";
+	info->iface		= "127.0.0.1";
+	info->port		= 0;
+
+	if (ifb_exhaust_fds(0) < -1) {
+		ifb_release_fds();
+		return 1;
+	}
+
+	info->options |= LWS_SERVER_OPTION_FAIL_UPON_UNABLE_TO_BIND;
+	vh = lws_create_vhost(context, info);
+	info->options = options;
+	ifb_release_fds();
+
+	lwsl_user("refused: %s\n", vh ? "FAIL: the vhost came up" : "PASS");
+
+	return !!vh;
+}
+
 /*
  * The deferred case listens once the periodic check retried it enough:
  * confirm a client can connect to it on 127.0.0.1
@@ -279,6 +312,8 @@ int main(int argc, const char **argv)
 #if defined(__linux__)
 	failed |= ifb_case_one_free(&info, "name", "lo", 1);
 #endif
+
+	failed |= ifb_case_refused(&info);
 
 	/*
 	 * deferred: no fd free, so the listen socket() fails, then the first

@@ -207,8 +207,9 @@
 	 * recommended.
 	 */
 #define LWS_SERVER_OPTION_FAIL_UPON_UNABLE_TO_BIND		 (1ll << 30)
-	/**< (VH) When instantiating a new vhost and the specified port is
-	 * already in use, a null value shall be return to signal the error.
+	/**< (VH) When instantiating a new vhost that can't listen on the
+	 * specified iface or port, a null value shall be return to signal the
+	 * error, instead of trying again later
 	 */
 
 #define LWS_SERVER_OPTION_H2_JUST_FIX_WINDOW_UPDATE_OVERFLOW	 (1ll << 31)

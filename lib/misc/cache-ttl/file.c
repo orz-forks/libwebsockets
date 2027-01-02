@@ -150,6 +150,52 @@ static void
 expiry_cb(lws_sorted_usec_list_t *sul);
 
 /*
+ * The jar path is UTF-8.  On windows, open() and the like take it for the
+ * system's ANSI code page instead, and then anything beyond ASCII in it names
+ * another directory, usually one that isn't there.
+ */
+
+#if defined(WIN32)
+static const WCHAR *
+nsc_wide_path(const char *path, WCHAR *wide /* NSC_PATH_MAX */)
+{
+	/* UTF-16 never needs more units than UTF-8 has bytes, so it fits */
+	if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, NSC_PATH_MAX) <= 0)
+		wide[0] = L'\0'; /* no file has this name */
+
+	return wide;
+}
+
+static int
+nsc_open(const char *path, int flags)
+{
+	WCHAR wide[NSC_PATH_MAX];
+
+	return _wopen(nsc_wide_path(path, wide), flags, 0600);
+}
+
+static int
+nsc_unlink(const char *path)
+{
+	WCHAR wide[NSC_PATH_MAX];
+
+	return _wunlink(nsc_wide_path(path, wide));
+}
+#else
+static int
+nsc_open(const char *path, int flags)
+{
+	return open(path, flags, 0600);
+}
+
+static int
+nsc_unlink(const char *path)
+{
+	return unlink(path);
+}
+#endif
+
+/*
  * Open the jar to read it.  This needs no lock, see nsc_replace(): whatever we
  * open is complete, and stays as it is until we close it.
  */
@@ -158,7 +204,7 @@ static int
 nsc_backing_open(lws_cache_nscookiejar_t *cache, const char *par)
 {
 	const char *jar = cache->cache.info.u.nscookiejar.filepath;
-	int fd = open(jar, LWS_O_RDONLY);
+	int fd = nsc_open(jar, LWS_O_RDONLY);
 
 #if defined(WIN32)
 	int n;
@@ -171,7 +217,7 @@ nsc_backing_open(lws_cache_nscookiejar_t *cache, const char *par)
 	 */
 	for (n = 0; fd < 0 && errno == EACCES && n < NSC_OPEN_RETRIES; n++) {
 		Sleep(0);
-		fd = open(jar, LWS_O_RDONLY);
+		fd = nsc_open(jar, LWS_O_RDONLY);
 	}
 #endif
 
@@ -192,7 +238,11 @@ static int
 nsc_replace(const char *from, const char *jar)
 {
 #if defined(WIN32)
-	return MoveFileExA(from, jar, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+	WCHAR wide_from[NSC_PATH_MAX], wide_jar[NSC_PATH_MAX];
+
+	return MoveFileExW(nsc_wide_path(from, wide_from),
+			   nsc_wide_path(jar, wide_jar),
+			   MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
 #else
 	return rename(from, jar);
 #endif
@@ -210,7 +260,7 @@ nsc_lock(const char *lock)
 	struct stat s;
 	int fd_lock, fd_old, stale;
 
-	fd_lock = open(lock, LWS_O_CREAT | O_EXCL, 0600);
+	fd_lock = nsc_open(lock, LWS_O_CREAT | O_EXCL);
 	if (fd_lock < 0 && errno == EEXIST) {
 		/*
 		 * Judge the age of the lock file we have open, not of whatever
@@ -218,7 +268,7 @@ nsc_lock(const char *lock)
 		 * is closed before the unlink, which windows refuses on a file
 		 * that is open.
 		 */
-		fd_old = open(lock, LWS_O_RDONLY);
+		fd_old = nsc_open(lock, LWS_O_RDONLY);
 		if (fd_old < 0)
 			return 1;
 		stale = !fstat(fd_old, &s) &&
@@ -227,8 +277,8 @@ nsc_lock(const char *lock)
 
 		if (stale) {
 			lwsl_notice("%s: removing stale %s\n", __func__, lock);
-			unlink(lock);
-			fd_lock = open(lock, LWS_O_CREAT | O_EXCL, 0600);
+			nsc_unlink(lock);
+			fd_lock = nsc_open(lock, LWS_O_CREAT | O_EXCL);
 		}
 	}
 
@@ -256,13 +306,13 @@ nsc_backing_open_lock(lws_cache_nscookiejar_t *cache, int mode, const char *par)
 		return -1;
 	}
 
-	fd = open(cache->cache.info.u.nscookiejar.filepath,
-		      LWS_O_CREAT | mode, 0600);
+	fd = nsc_open(cache->cache.info.u.nscookiejar.filepath,
+		      LWS_O_CREAT | mode);
 
 	if (fd == -1) {
 		lwsl_warn("%s: unable to open or create %s\n", __func__,
 				cache->cache.info.u.nscookiejar.filepath);
-		unlink(lock);
+		nsc_unlink(lock);
 	}
 
 	return fd;
@@ -279,7 +329,7 @@ nsc_backing_close_unlock(lws_cache_nscookiejar_t *cache, int fd)
 		close(fd);
 	if (nsc_sibling_path(cache, lock, sizeof(lock), ".LCK"))
 		return; /* we can't have locked it either */
-	unlink(lock);
+	nsc_unlink(lock);
 }
 
 /*
@@ -841,7 +891,7 @@ nsc_regen(lws_cache_nscookiejar_t *cache, const char *specific_key_delete,
 		nsc_backing_close_unlock(cache, fd);
 		return 1;
 	}
-	unlink(filepath);
+	nsc_unlink(filepath);
 
 	if (lws_fi(&cache->cache.info.cx->fic, "cache_regen_temp_open"))
 		goto bail;
@@ -851,7 +901,7 @@ nsc_regen(lws_cache_nscookiejar_t *cache, const char *specific_key_delete,
 	 * (eg, planted by another user in a shared dir), we must not write the
 	 * jar through it
 	 */
-	ctx.fdt = open(filepath, LWS_O_CREAT | O_EXCL | LWS_O_WRONLY, 0600);
+	ctx.fdt = nsc_open(filepath, LWS_O_CREAT | O_EXCL | LWS_O_WRONLY);
 	if (ctx.fdt < 0)
 		goto bail;
 
@@ -927,7 +977,7 @@ bail1:
 	if (ctx.fdt >= 0)
 		close(ctx.fdt);
 bail:
-	unlink(filepath);
+	nsc_unlink(filepath);
 
 	nsc_backing_close_unlock(cache, fd);
 
@@ -1229,7 +1279,7 @@ lws_cache_nscookiejar_expunge(struct lws_cache_ttl_lru *_c)
 	if (!cache || nsc_in_memory(cache))
 		return 0;
 
-	r = unlink(cache->cache.info.u.nscookiejar.filepath);
+	r = nsc_unlink(cache->cache.info.u.nscookiejar.filepath);
 	if (r)
 		lwsl_warn("%s: failed to unlink %s\n", __func__,
 				cache->cache.info.u.nscookiejar.filepath);

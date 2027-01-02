@@ -206,9 +206,8 @@ lws_cache_write_through(struct lws_cache_ttl_lru *cache,
 		/*
 		 * This level refused the new item, but it must not keep
 		 * serving the old one either.  If it only could not take it
-		 * now, eg, because another process has the cookie jar locked,
-		 * the old one stays: the others that share the backing store
-		 * are better off with that than with none.
+		 * now, eg, OOM, the old one stays: the others that share the
+		 * backing store are better off with that than with none.
 		 */
 		if (m > 0 && levels[n] != cache)
 			levels[n]->info.ops->invalidate(levels[n],
@@ -340,10 +339,10 @@ __lws_cache_lookup(struct lws_cache_ttl_lru *cache, const char *wildcard_key,
 	}
 
 	/*
-	 * L1 may hold items the backing store does not, eg, the backing
-	 * store refused the write because the cookie jar was locked by
-	 * another process at the time.  Add those, matched with the rules of
-	 * the backing store level.
+	 * L1 may hold items the backing store does not, eg, the cookie jar
+	 * was locked by another process when they were written, and has to be
+	 * changed later.  Add those, matched with the rules of the backing
+	 * store level.
 	 */
 
 	if (l1 != cache &&

@@ -119,6 +119,59 @@ enum {
 #define NSC_OPEN_RETRIES		200
 
 /*
+ * How often in a row windows has to refuse to create the lock file, and then has
+ * none there, until we believe that we may not create it
+ */
+#define NSC_LOCK_ABSENT			10
+
+/*
+ * When to try again to change the jar.  If another process was doing that, the
+ * wait doubles each time, since it may also have died with the lock.  Anything
+ * else, eg, a full disk, is not over that soon.
+ */
+#define NSC_RETRY_MIN_US		(10 * LWS_US_PER_MS)
+#define NSC_RETRY_MAX_US		(1 * LWS_US_PER_SEC)
+#define NSC_RETRY_FAILED_US		(10 * LWS_US_PER_SEC)
+
+/* how often lws_cookie_jar_sync() looks if the other process is done */
+#define NSC_SYNC_POLL_MS		2
+
+/*
+ * Others wait while we rewrite the jar, and it can have thousands of lines: so
+ * they are not read and written one by one
+ */
+#define NSC_IO_BUF			4096
+
+enum {
+	NSC_CHANGE_OK,
+	NSC_CHANGE_BUSY,	/* another process is in the way just now */
+	NSC_CHANGE_FAILED,
+};
+
+/*
+ * What the jar has for an item: a hash of its line, 0 if there is none
+ */
+typedef struct nsc_state {
+	uint64_t	hash;
+	lws_usec_t	expiry;
+} nsc_state_t;
+
+/*
+ * A change of the jar.  It is on cache->changes until it is in the file.  Until
+ * then lookup() and get() leave the item out: what it is now, L1 knows.
+ */
+typedef struct nsc_change {
+	lws_dll2_t	list;
+	size_t		size;		/* of the line, 0: remove the item */
+	size_t		host_lines;	/* see nsc_host_full() */
+	nsc_state_t	before;		/* in the jar, when this had to wait */
+	nsc_state_t	now;		/* see nsc_get_states() */
+	char		waits;
+
+	/* the tag and its NUL, then the line, are overcommitted */
+} nsc_change_t;
+
+/*
  * The jar path plus ".LCK" or ".tmp" has to fit in this.  create() refuses a
  * jar path that does not, since a truncated sibling path could be the jar
  * itself, or some other file, that we would then lock, rewrite or unlink.
@@ -221,8 +274,12 @@ nsc_backing_open(lws_cache_nscookiejar_t *cache, const char *par)
 	}
 #endif
 
-	if (fd < 0)
+	if (fd < 0) {
+		int err = errno;
+
 		lwsl_info("%s: %s: unable to open %s\n", __func__, par, jar);
+		errno = err; /* see nsc_change() */
+	}
 
 	return fd;
 }
@@ -239,83 +296,148 @@ nsc_replace(const char *from, const char *jar)
 {
 #if defined(WIN32)
 	WCHAR wide_from[NSC_PATH_MAX], wide_jar[NSC_PATH_MAX];
+	DWORD attr;
 
-	return MoveFileExW(nsc_wide_path(from, wide_from),
-			   nsc_wide_path(jar, wide_jar),
-			   MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+	nsc_wide_path(jar, wide_jar);
+	if (MoveFileExW(nsc_wide_path(from, wide_from), wide_jar,
+			MOVEFILE_REPLACE_EXISTING))
+		return NSC_CHANGE_OK;
+
+	attr = GetFileAttributesW(wide_jar);
+
+	return attr != INVALID_FILE_ATTRIBUTES &&
+	       (attr & FILE_ATTRIBUTE_READONLY) ? NSC_CHANGE_FAILED :
+						  NSC_CHANGE_BUSY;
 #else
-	return rename(from, jar);
+	return rename(from, jar) ? NSC_CHANGE_FAILED : NSC_CHANGE_OK;
 #endif
+}
+
+static int
+nsc_lock_is_stale(const char *lock)
+{
+#if defined(WIN32)
+	WCHAR wide[NSC_PATH_MAX];
+	struct __stat64 s;
+
+	/*
+	 * Its owner can't remove the lock file while we have it open, and then
+	 * it stays until it is stale.  So we don't open it.
+	 */
+	if (_wstat64(nsc_wide_path(lock, wide), &s))
+		return 0;
+#else
+	struct stat s;
+	int fd, n;
+
+	/*
+	 * Judge the age of the lock file we have open, not of whatever the path
+	 * might name by the time we looked it up again.
+	 */
+	fd = nsc_open(lock, LWS_O_RDONLY);
+	if (fd < 0)
+		return 0;
+	n = fstat(fd, &s);
+	close(fd);
+	if (n)
+		return 0;
+#endif
+
+	return time(NULL) - s.st_mtime > NSC_LOCK_STALE_SECS;
 }
 
 /*
  * We are on the event loop, so we never wait for another process to finish
- * changing the jar: if it has the lock, our change fails like any other jar
- * error would (the caller still has L1, and the expiry sweep comes again).
+ * changing the jar: if it has the lock, we try again later, see nsc_update().
  */
 
 static int
 nsc_lock(const char *lock)
 {
-	struct stat s;
-	int fd_lock, fd_old, stale;
+	int fd = nsc_open(lock, LWS_O_CREAT | O_EXCL);
 
-	fd_lock = nsc_open(lock, LWS_O_CREAT | O_EXCL);
-	if (fd_lock < 0 && errno == EEXIST) {
-		/*
-		 * Judge the age of the lock file we have open, not of whatever
-		 * the path might name by the time we looked it up again.  It
-		 * is closed before the unlink, which windows refuses on a file
-		 * that is open.
-		 */
-		fd_old = nsc_open(lock, LWS_O_RDONLY);
-		if (fd_old < 0)
-			return 1;
-		stale = !fstat(fd_old, &s) &&
-			time(NULL) - s.st_mtime > NSC_LOCK_STALE_SECS;
-		close(fd_old);
+#if defined(WIN32)
+	WCHAR wide[NSC_PATH_MAX];
+	int n;
 
-		if (stale) {
-			lwsl_notice("%s: removing stale %s\n", __func__, lock);
-			nsc_unlink(lock);
-			fd_lock = nsc_open(lock, LWS_O_CREAT | O_EXCL);
-		}
+	/*
+	 * This is EACCES while the lock file is being removed, but also if we
+	 * may not create files here.  Then there is never one.
+	 */
+	nsc_wide_path(lock, wide);
+	for (n = 0; fd < 0 && errno == EACCES && n < NSC_LOCK_ABSENT; n++) {
+		if (GetFileAttributesW(wide) != INVALID_FILE_ATTRIBUTES ||
+		    GetLastError() != ERROR_FILE_NOT_FOUND)
+			return NSC_CHANGE_BUSY;
+		fd = nsc_open(lock, LWS_O_CREAT | O_EXCL);
+	}
+#endif
+
+	if (fd < 0 && errno == EEXIST) {
+		if (!nsc_lock_is_stale(lock))
+			return NSC_CHANGE_BUSY;
+
+		lwsl_notice("%s: removing stale %s\n", __func__, lock);
+		nsc_unlink(lock);
+		fd = nsc_open(lock, LWS_O_CREAT | O_EXCL);
+		if (fd < 0)
+			/* somebody else was faster */
+			return NSC_CHANGE_BUSY;
 	}
 
-	if (fd_lock < 0)
-		return 1;
+	if (fd < 0)
+		return NSC_CHANGE_FAILED;
 
-	close(fd_lock);
+	close(fd);
 
-	return 0;
+	return NSC_CHANGE_OK;
+}
+
+static void
+nsc_unlock(const char *lock)
+{
+#if defined(WIN32)
+	int n;
+
+	/*
+	 * It fails while an older version of lws, which does open the lock file,
+	 * looks at how old it is
+	 */
+	for (n = 0; nsc_unlink(lock) && errno == EACCES &&
+		    n < NSC_OPEN_RETRIES; n++)
+		Sleep(0);
+#else
+	nsc_unlink(lock);
+#endif
 }
 
 static int
-nsc_backing_open_lock(lws_cache_nscookiejar_t *cache, int mode, const char *par)
+nsc_backing_open_lock(lws_cache_nscookiejar_t *cache, int mode, int *pfd)
 {
 	char lock[NSC_PATH_MAX];
-	int fd;
-
-	lwsl_debug("%s: %s\n", __func__, par);
+	int n;
 
 	if (nsc_sibling_path(cache, lock, sizeof(lock), ".LCK"))
-		return -1;
+		return NSC_CHANGE_FAILED;
 
-	if (nsc_lock(lock)) {
-		lwsl_info("%s: %s: jar busy, errno %d\n", __func__, par, errno);
-		return -1;
+	n = nsc_lock(lock);
+	if (n) {
+		lwsl_info("%s: jar busy, errno %d\n", __func__, errno);
+		return n;
 	}
 
-	fd = nsc_open(cache->cache.info.u.nscookiejar.filepath,
-		      LWS_O_CREAT | mode);
+	*pfd = nsc_open(cache->cache.info.u.nscookiejar.filepath,
+			LWS_O_CREAT | mode);
 
-	if (fd == -1) {
+	if (*pfd == -1) {
 		lwsl_warn("%s: unable to open or create %s\n", __func__,
 				cache->cache.info.u.nscookiejar.filepath);
-		nsc_unlink(lock);
+		nsc_unlock(lock);
+
+		return NSC_CHANGE_FAILED;
 	}
 
-	return fd;
+	return NSC_CHANGE_OK;
 }
 
 static void
@@ -329,7 +451,7 @@ nsc_backing_close_unlock(lws_cache_nscookiejar_t *cache, int fd)
 		close(fd);
 	if (nsc_sibling_path(cache, lock, sizeof(lock), ".LCK"))
 		return; /* we can't have locked it either */
-	nsc_unlink(lock);
+	nsc_unlock(lock);
 }
 
 /*
@@ -360,7 +482,9 @@ nscookiejar_iterate(lws_cache_nscookiejar_t *cache, int fd,
 {
 	int r = LCN_SOL, e;
 	char temp[NSC_LINE_BUF], eof = 0, skip = 0;
+	char io[NSC_IO_BUF];
 	size_t n = 0; /* bytes held in temp */
+	size_t io_pos = 0, io_len = 0;
 
 	if (lseek(fd, 0, SEEK_SET) == (off_t)-1)
 		return NIR_FINISH_ERROR;
@@ -369,9 +493,8 @@ nscookiejar_iterate(lws_cache_nscookiejar_t *cache, int fd,
 		const char *eol;
 		size_t len;
 
-		if (!eof && n < sizeof(temp)) {
-			ssize_t n1s = read(fd, temp + n,
-					  LWS_POSIX_LENGTH_CAST(sizeof(temp) - n));
+		if (!eof && n < sizeof(temp) && io_pos == io_len) {
+			ssize_t n1s = read(fd, io, sizeof(io));
 
 			if (n1s < 0) {
 				if (errno == EINTR)
@@ -381,9 +504,16 @@ nscookiejar_iterate(lws_cache_nscookiejar_t *cache, int fd,
 			}
 			if (!n1s)
 				eof = 1;
-			else
-				n += (size_t)n1s;
+			io_pos = 0;
+			io_len = (size_t)n1s;
 		}
+
+		len = io_len - io_pos;
+		if (len > sizeof(temp) - n)
+			len = sizeof(temp) - n;
+		memcpy(temp + n, io + io_pos, len);
+		n += len;
+		io_pos += len;
 
 		if (!n) /* ie, eof with nothing left over */
 			return 0;
@@ -652,6 +782,28 @@ nsc_line_to_tag(lws_cache_nscookiejar_t *cache, const char *buf, size_t size,
 	return NSC_LTT_OK;
 }
 
+static nsc_change_t *
+nsc_find_change(lws_cache_nscookiejar_t *cache, const char *tag)
+{
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&cache->changes)) {
+		nsc_change_t *c = lws_container_of(d, nsc_change_t, list);
+
+		if (!strcmp((const char *)&c[1], tag))
+			return c;
+	} lws_end_foreach_dll(d);
+
+	return NULL;
+}
+
+static const char *
+nsc_change_line(const nsc_change_t *c)
+{
+	const char *tag = (const char *)&c[1];
+
+	return tag + strlen(tag) + 1;
+}
+
 struct nsc_lookup_ctx {
 	const char		*wildcard_key;
 	lws_dll2_owner_t	*results_owner;
@@ -688,6 +840,10 @@ nsc_lookup_cb(lws_cache_nscookiejar_t *cache, void *opaque, int flags,
 			    sizeof(tag), &expiry) ||
 	    (expiry && expiry <= nsc_now(cache)))
 		/* not indexable, or expired and not yet swept */
+		return NIR_CONTINUE;
+
+	if (nsc_find_change(cache, tag))
+		/* the file has the old one, and L1 the new one if there is one */
 		return NIR_CONTINUE;
 
 	if (lws_cache_nscookiejar_tag_match(&cache->cache,
@@ -756,8 +912,7 @@ lws_cache_nscookiejar_lookup(struct lws_cache_ttl_lru *_c,
  * file regeneration, but if we don't want to keep it all in heap, and we want
  * this cookie jar format, that is what we are into.
  *
- * Allow to optionally add a "line", optionally wildcard delete tags, and always
- * delete expired entries.
+ * Put all of cache->changes into it, and always delete expired entries.
  *
  * Although we can rely on the lws thread to be doing this, multiple processes
  * may be using the cookie jar and can tread on each other.  So we use a lock
@@ -769,17 +924,103 @@ lws_cache_nscookiejar_lookup(struct lws_cache_ttl_lru *_c,
  */
 
 struct nsc_regen_ctx {
-	const char		*specific_key_delete;
-	const char		*add_host; /* host column of the added line */
 	lws_usec_t		curr;
-	size_t			add_host_len;
 	size_t			lines; /* lines kept so far */
 	size_t			max_lines;
 	size_t			max_bytes;
-	size_t			host_lines; /* kept for add_host so far */
+	size_t			used; /* bytes in buf */
 	int			fdt;
 	char			drop;
+	char			buf[NSC_IO_BUF];
 };
+
+static int
+nsc_regen_flush(struct nsc_regen_ctx *ctx)
+{
+	size_t used = ctx->used;
+
+	ctx->used = 0;
+
+	return used && write(ctx->fdt, ctx->buf, LWS_POSIX_LENGTH_CAST(used)) !=
+							(ssize_t)used;
+}
+
+static int
+nsc_regen_write(struct nsc_regen_ctx *ctx, const char *buf, size_t size)
+{
+	while (size) {
+		size_t n = sizeof(ctx->buf) - ctx->used;
+
+		if (n > size)
+			n = size;
+		memcpy(ctx->buf + ctx->used, buf, n);
+		ctx->used += n;
+		buf += n;
+		size -= n;
+
+		if (ctx->used == sizeof(ctx->buf) && nsc_regen_flush(ctx))
+			return 1;
+	}
+
+	return 0;
+}
+
+/*
+ * Count a line of the host in this tag, if we add one for the same host, and say
+ * if that is one too many.  The newest lines are counted first, so it is the
+ * oldest that go.
+ */
+
+static int
+nsc_host_full(lws_cache_nscookiejar_t *cache, const char *tag)
+{
+	size_t hl = strcspn(tag, "|") + 1;
+
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&cache->changes)) {
+		nsc_change_t *c = lws_container_of(d, nsc_change_t, list);
+
+		if (c->size && !strncmp((const char *)&c[1], tag, hl))
+			return ++c->host_lines > NSC_MAX_LINES_PER_HOST;
+	} lws_end_foreach_dll(d);
+
+	return 0;
+}
+
+static int
+nsc_jar_full(lws_cache_nscookiejar_t *cache, const struct nsc_regen_ctx *ctx)
+{
+	return ctx->lines >= ctx->max_lines ||
+	       cache->cache.current_footprint >= ctx->max_bytes;
+}
+
+static int
+nsc_regen_add(lws_cache_nscookiejar_t *cache, struct nsc_regen_ctx *ctx)
+{
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&cache->changes)) {
+		nsc_change_t *c = lws_container_of(d, nsc_change_t, list);
+
+		c->host_lines = 0;
+	} lws_end_foreach_dll(d);
+
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&cache->changes)) {
+		nsc_change_t *c = lws_container_of(d, nsc_change_t, list);
+
+		if (c->size && !nsc_host_full(cache, (const char *)&c[1]) &&
+		    !nsc_jar_full(cache, ctx)) {
+			if (nsc_regen_write(ctx, nsc_change_line(c), c->size) ||
+			    nsc_regen_write(ctx, "\n", 1))
+				return 1;
+
+			cache->cache.current_footprint += (uint64_t)c->size + 1u;
+			ctx->lines++;
+		}
+	} lws_end_foreach_dll(d);
+
+	return 0;
+}
 
 /* only used by nsc_regen() */
 
@@ -817,28 +1058,18 @@ nsc_regen_cb(lws_cache_nscookiejar_t *cache, void *opaque, int flags,
 
 		/* a specific key is matched literally, never as a wildcard */
 
-		if (ctx->specific_key_delete &&
-		    !strcmp(ctx->specific_key_delete, tag)) {
+		if (nsc_find_change(cache, tag)) {
 			lwsl_cache("%s: dropping %s\n", __func__, tag);
 			goto drop;
 		}
 
-		/*
-		 * The line we are adding went first, so a host that has too
-		 * many already loses its oldest ones
-		 */
-
-		if (ctx->add_host &&
-		    !strncmp(tag, ctx->add_host, ctx->add_host_len) &&
-		    tag[ctx->add_host_len] == LWSCTAG_SEP &&
-		    ++ctx->host_lines > NSC_MAX_LINES_PER_HOST)
+		if (nsc_host_full(cache, tag))
 			goto drop;
 
 limits:
 		/* newest lines are first, so the oldest go past the limits */
 
-		if (ctx->lines >= ctx->max_lines ||
-		    cache->cache.current_footprint >= ctx->max_bytes)
+		if (nsc_jar_full(cache, ctx))
 			goto drop;
 		ctx->lines++;
 
@@ -854,12 +1085,9 @@ limits:
 
 	cache->cache.current_footprint += (uint64_t)size;
 
-	if (write(ctx->fdt, buf, LWS_POSIX_LENGTH_CAST(size)) != (ssize_t)size)
+	if (nsc_regen_write(ctx, buf, size) ||
+	    ((flags & LCN_EOL) && nsc_regen_write(ctx, "\n", 1)))
 		return NIR_FINISH_ERROR;
-
-	if (flags & LCN_EOL)
-		if ((size_t)write(ctx->fdt, "\n", 1) != 1)
-			return NIR_FINISH_ERROR;
 
 	return 0;
 
@@ -869,27 +1097,120 @@ drop:
 	return NIR_CONTINUE;
 }
 
+static void
+nsc_drop_change(lws_cache_nscookiejar_t *cache, nsc_change_t *c)
+{
+	lws_dll2_remove(&c->list);
+	lws_free(c);
+}
+
 static int
-nsc_regen(lws_cache_nscookiejar_t *cache, const char *specific_key_delete,
-	  const void *pay, size_t pay_size)
+nsc_states_cb(lws_cache_nscookiejar_t *cache, void *opaque, int flags,
+	      const char *buf, size_t size)
+{
+	nsc_change_t **pc = (nsc_change_t **)opaque;
+	char tag[NSC_TAG_MAX];
+	lws_usec_t expiry;
+	size_t n;
+
+	if (flags & LCN_SOL) {
+		*pc = nsc_line_to_tag(cache, buf, size, !!(flags & LCN_EOL),
+				      tag, sizeof(tag), &expiry) ? NULL :
+			nsc_find_change(cache, tag);
+		if (*pc) {
+			(*pc)->now.hash = 0xcbf29ce484222325ull;
+			(*pc)->now.expiry = expiry;
+		}
+	}
+
+	if (*pc)
+		/* FNV-1a */
+		for (n = 0; n < size; n++)
+			(*pc)->now.hash = ((*pc)->now.hash ^ (uint8_t)buf[n]) *
+					  0x100000001b3ull;
+
+	return NIR_CONTINUE;
+}
+
+/*
+ * Find out what the jar has for each item that is on cache->changes
+ */
+
+static int
+nsc_get_states(lws_cache_nscookiejar_t *cache, int fd)
+{
+	nsc_change_t *c = NULL;
+
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&cache->changes)) {
+		memset(&lws_container_of(d, nsc_change_t, list)->now, 0,
+		       sizeof(nsc_state_t));
+	} lws_end_foreach_dll(d);
+
+	return nscookiejar_iterate(cache, fd, nsc_states_cb, &c);
+}
+
+/*
+ * If somebody else has changed an item while our change of it was waiting, theirs
+ * is the newer one.  That an old line has expired meanwhile is no change.
+ */
+
+static int
+nsc_drop_outdated(lws_cache_nscookiejar_t *cache, int fd, lws_usec_t curr)
+{
+	int waits = 0;
+
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&cache->changes)) {
+		waits |= lws_container_of(d, nsc_change_t, list)->waits;
+	} lws_end_foreach_dll(d);
+
+	if (!waits)
+		return 0;
+
+	if (nsc_get_states(cache, fd))
+		return 1;
+
+	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
+				   lws_dll2_get_head(&cache->changes)) {
+		nsc_change_t *c = lws_container_of(d, nsc_change_t, list);
+		int was, is;
+
+		/*
+		 * An expiry is only known to the second.  So the same line may
+		 * seem to have expired now and not before, or the other way
+		 * around, and others may remove it up to 1s before we would.
+		 */
+		was = c->before.hash && (!c->before.expiry ||
+			c->before.expiry > curr + LWS_US_PER_SEC);
+		is = c->now.hash && (!c->now.expiry || c->now.expiry > curr);
+
+		if (c->waits && c->before.hash != c->now.hash && (was || is))
+			nsc_drop_change(cache, c);
+	} lws_end_foreach_dll_safe(d, d1);
+
+	return 0;
+}
+
+static int
+nsc_regen(lws_cache_nscookiejar_t *cache)
 {
 	struct nsc_regen_ctx ctx;
 	char filepath[NSC_PATH_MAX];
-	int fd, ret = 1;
-
-	if (nsc_in_memory(cache))
-		return 0;
+	int fd, ret;
 
 	memset(&ctx, 0, sizeof(ctx));
 	ctx.fdt = -1;
 
-	fd = nsc_backing_open_lock(cache, LWS_O_RDONLY, __func__);
-	if (fd < 0)
-		return 1;
+	ret = nsc_backing_open_lock(cache, LWS_O_RDONLY, &fd);
+	if (ret)
+		return ret;
+
+	ret = NSC_CHANGE_FAILED;
 
 	if (nsc_sibling_path(cache, filepath, sizeof(filepath), ".tmp")) {
 		nsc_backing_close_unlock(cache, fd);
-		return 1;
+		return ret;
 	}
 	nsc_unlink(filepath);
 
@@ -902,48 +1223,41 @@ nsc_regen(lws_cache_nscookiejar_t *cache, const char *specific_key_delete,
 	 * jar through it
 	 */
 	ctx.fdt = nsc_open(filepath, LWS_O_CREAT | O_EXCL | LWS_O_WRONLY);
-	if (ctx.fdt < 0)
+	if (ctx.fdt < 0) {
+#if defined(WIN32)
+		/* an old one is still being removed: we can create files here */
+		ret = NSC_CHANGE_BUSY;
+#endif
 		goto bail;
+	}
 
 	/* magic header */
 
 	if (lws_fi(&cache->cache.info.cx->fic, "cache_regen_temp_write") ||
 	/* other consumers insist to see this at start of cookie jar */
-	    write(ctx.fdt, "# Netscape HTTP Cookie File\n", 28) != 28)
+	    nsc_regen_write(&ctx, "# Netscape HTTP Cookie File\n", 28))
 		goto bail1;
 
-	/* if we are adding something, put it first */
-
-	if (pay &&
-	    write(ctx.fdt, pay, LWS_POSIX_LENGTH_CAST(pay_size)) !=
-						    (ssize_t)pay_size)
-		goto bail1;
-	if (pay && write(ctx.fdt, "\n", 1u) != (ssize_t)1)
-		goto bail1;
-
-	cache->cache.current_footprint = pay ? (uint64_t)pay_size + 1u : 0u;
-
-	ctx.specific_key_delete = specific_key_delete;
+	cache->cache.current_footprint = 0;
 	ctx.curr = nsc_now(cache);
 	ctx.max_lines = cache->cache.info.max_items ?
 			cache->cache.info.max_items : NSC_DEFAULT_MAX_LINES;
 	ctx.max_bytes = cache->cache.info.max_footprint ?
 			cache->cache.info.max_footprint : NSC_DEFAULT_MAX_BYTES;
 
-	if (pay) {
-		const char *tab = memchr(pay, '\t', pay_size);
+	if (nsc_drop_outdated(cache, fd, ctx.curr))
+		goto bail1;
 
-		/* write() only lets well-formed lines through */
-		ctx.add_host = (const char *)pay;
-		ctx.add_host_len = tab ? lws_ptr_diff_size_t(tab, pay) : 0;
-		ctx.host_lines = 1; /* the one we are adding */
-		ctx.lines = 1;
-	}
+	/* if we are adding something, put it first */
+
+	if (nsc_regen_add(cache, &ctx))
+		goto bail1;
 
 	cache->earliest_expiry = 0;
 
 	if (lws_fi(&cache->cache.info.cx->fic, "cache_regen_iter_fail") ||
-	    nscookiejar_iterate(cache, fd, nsc_regen_cb, &ctx))
+	    nscookiejar_iterate(cache, fd, nsc_regen_cb, &ctx) ||
+	    nsc_regen_flush(&ctx))
 		goto bail1;
 
 	close(ctx.fdt);
@@ -960,17 +1274,11 @@ nsc_regen(lws_cache_nscookiejar_t *cache, const char *specific_key_delete,
 	fd = -1;
 #endif
 
-	if (nsc_replace(filepath, cache->cache.info.u.nscookiejar.filepath)) {
+	ret = nsc_replace(filepath, cache->cache.info.u.nscookiejar.filepath);
+	if (ret)
 		lwsl_info("%s: unable to replace %s\n", __func__,
 			  cache->cache.info.u.nscookiejar.filepath);
-		goto bail;
-	}
 
-	if (cache->earliest_expiry)
-		lws_cache_schedule(&cache->cache, expiry_cb,
-				   cache->earliest_expiry);
-
-	ret = 0;
 	goto bail;
 
 bail1:
@@ -985,6 +1293,97 @@ bail:
 }
 
 static void
+nsc_drop_changes(lws_cache_nscookiejar_t *cache)
+{
+	while (cache->changes.head)
+		nsc_drop_change(cache, lws_container_of(cache->changes.head,
+							nsc_change_t, list));
+}
+
+/*
+ * Bring the file up to date.  If that is not possible now, the sul does it
+ * later.
+ */
+
+static int
+nsc_update(lws_cache_nscookiejar_t *cache, int from_sul)
+{
+	int ret = nsc_regen(cache);
+
+	if (ret) {
+		if (cache->retry_us && !from_sul)
+			/* the sul is waiting to try it already */
+			return ret;
+
+		cache->retry_us = ret == NSC_CHANGE_FAILED ? NSC_RETRY_FAILED_US :
+				!cache->retry_us ? NSC_RETRY_MIN_US :
+				cache->retry_us * 2 > NSC_RETRY_MAX_US ?
+				NSC_RETRY_MAX_US : cache->retry_us * 2;
+		lws_cache_schedule(&cache->cache, expiry_cb,
+				   nsc_now(cache) + cache->retry_us);
+
+		return ret;
+	}
+
+	nsc_drop_changes(cache);
+	cache->retry_us = 0;
+
+	if (cache->earliest_expiry)
+		lws_cache_schedule(&cache->cache, expiry_cb,
+				   cache->earliest_expiry);
+	else
+		lws_cache_unschedule(&cache->cache);
+
+	return ret;
+}
+
+static int
+nsc_earliest_cb(lws_cache_nscookiejar_t *cache, void *opaque, int flags,
+		const char *buf, size_t size)
+{
+	char tag[NSC_TAG_MAX];
+	lws_usec_t expiry;
+
+	if ((flags & LCN_SOL) &&
+	    !nsc_line_to_tag(cache, buf, size, !!(flags & LCN_EOL), tag,
+			     sizeof(tag), &expiry) &&
+	    expiry && (!cache->earliest_expiry ||
+		       cache->earliest_expiry > expiry))
+		cache->earliest_expiry = expiry;
+
+	return NIR_CONTINUE;
+}
+
+/*
+ * Remove what has expired from the file, and find out when the next will.  Every
+ * process does this when it starts, so the file is only changed if there is
+ * something to remove: otherwise they would be in each other's way all the time.
+ */
+
+static void
+nsc_sweep(lws_cache_nscookiejar_t *cache, int from_sul)
+{
+	int fd = nsc_backing_open(cache, __func__);
+
+	cache->earliest_expiry = 0;
+	if (fd >= 0) {
+		nscookiejar_iterate(cache, fd, nsc_earliest_cb, NULL);
+		close(fd);
+	}
+
+	if (cache->earliest_expiry &&
+	    cache->earliest_expiry <= nsc_now(cache)) {
+		nsc_update(cache, from_sul);
+		return;
+	}
+
+	cache->retry_us = 0;
+	if (cache->earliest_expiry)
+		lws_cache_schedule(&cache->cache, expiry_cb,
+				   cache->earliest_expiry);
+}
+
+static void
 expiry_cb(lws_sorted_usec_list_t *sul)
 {
 	lws_cache_nscookiejar_t *cache = (lws_cache_nscookiejar_t *)
@@ -992,17 +1391,103 @@ expiry_cb(lws_sorted_usec_list_t *sul)
 
 	lws_cache_lock(&cache->cache); /* ---------------------- cache { */
 
-	/*
-	 * regen the cookie jar without changes, so expired are removed and
-	 * new earliest expired computed
-	 */
-	if (!nsc_regen(cache, NULL, NULL, 0) && cache->earliest_expiry)
-		lws_cache_schedule(&cache->cache, expiry_cb,
-				   cache->earliest_expiry);
+	if (cache->changes.count)
+		nsc_update(cache, 1);
+	else
+		nsc_sweep(cache, 1);
 
 	lws_cache_unlock(&cache->cache); /* --------------------- } cache */
 }
 
+/*
+ * Note the change, and put it in the file if nobody is in the way.  A newer
+ * change of the same item replaces one that is still waiting.
+ */
+
+static int
+nsc_change(lws_cache_nscookiejar_t *cache, const char *tag, const void *line,
+	   size_t size)
+{
+	size_t tl = strlen(tag) + 1, max = cache->cache.info.max_items ?
+			cache->cache.info.max_items : NSC_DEFAULT_MAX_LINES;
+	nsc_change_t *c, *old;
+	int fd;
+
+	if (nsc_in_memory(cache))
+		return 0;
+
+	c = lws_zalloc(sizeof(*c) + tl + size, __func__);
+	if (!c)
+		return -1; /* the jar is as it was */
+
+	c->size = size;
+	memcpy(&c[1], tag, tl);
+	if (size)
+		memcpy((char *)&c[1] + tl, line, size);
+
+	old = nsc_find_change(cache, tag);
+	if (old)
+		nsc_drop_change(cache, old);
+
+	lws_dll2_add_head(&c->list, &cache->changes);
+
+	if (cache->changes.count > max)
+		nsc_drop_change(cache, lws_container_of(
+				lws_dll2_get_tail(&cache->changes),
+				nsc_change_t, list));
+
+	if (!nsc_update(cache, 0))
+		return 0;
+
+	/* it has to wait: remember what it is to replace */
+
+	fd = nsc_backing_open(cache, __func__);
+	if (fd < 0 && errno != ENOENT)
+		return 0;
+
+	if (fd < 0 || !nsc_get_states(cache, fd)) {
+		c->before = c->now;
+		c->waits = 1;
+	}
+	if (fd >= 0)
+		close(fd);
+
+	return 0;
+}
+
+static int
+nsc_sync(lws_cache_nscookiejar_t *cache, lws_usec_t max_us)
+{
+	lws_usec_t end = lws_now_usecs() + max_us;
+	int ret = NSC_CHANGE_OK;
+
+	while (cache->changes.count) {
+		ret = nsc_update(cache, 0);
+		if (ret != NSC_CHANGE_BUSY || lws_now_usecs() >= end)
+			break;
+		lws_msleep(NSC_SYNC_POLL_MS);
+	}
+
+	return ret == NSC_CHANGE_BUSY ? 1 : ret == NSC_CHANGE_FAILED ? -1 : 0;
+}
+
+#if defined(LWS_WITH_CLIENT)
+int
+lws_cookie_jar_sync(struct lws_context *cx, unsigned int max_ms)
+{
+	int ret;
+
+	if (!cx->nsc)
+		return 0;
+
+	lws_cache_lock(cx->nsc); /* ---------------------------- cache { */
+	ret = nsc_sync((lws_cache_nscookiejar_t *)cx->nsc,
+		       (lws_usec_t)max_ms * LWS_US_PER_MS);
+	lws_cache_unlock(cx->nsc); /* --------------------------- } cache */
+
+	return ret;
+}
+#endif
 
 /*
  * The jar is a line-oriented text file shared with other cookie consumers,
@@ -1085,13 +1570,7 @@ lws_cache_nscookiejar_write(struct lws_cache_ttl_lru *_c,
 	if (ppvoid)
 		*ppvoid = NULL;
 
-	if (nsc_regen(cache, tag, source, size)) {
-		lwsl_warn("%s: regen failed\n", __func__);
-
-		return -1; /* the jar is as it was */
-	}
-
-	return 0;
+	return nsc_change(cache, tag, source, size);
 }
 
 struct nsc_get_ctx {
@@ -1206,7 +1685,7 @@ lws_cache_nscookiejar_get(struct lws_cache_ttl_lru *_c,
 	struct nsc_get_ctx ctx;
 	int ret, fd;
 
-	if (nsc_in_memory(cache))
+	if (nsc_in_memory(cache) || nsc_find_change(cache, specific_key))
 		return 1;
 
 	fd = nsc_backing_open(cache, __func__);
@@ -1237,7 +1716,7 @@ lws_cache_nscookiejar_invalidate(struct lws_cache_ttl_lru *_c,
 {
 	lws_cache_nscookiejar_t *cache = (lws_cache_nscookiejar_t *)_c;
 
-	return nsc_regen(cache, specific_key, NULL, 0);
+	return !!nsc_change(cache, specific_key, NULL, 0);
 }
 
 static struct lws_cache_ttl_lru *
@@ -1263,7 +1742,11 @@ lws_cache_nscookiejar_create(const struct lws_cache_creation_info *info)
 	 * We need to scan the file, if it exists, and find the earliest
 	 * expiry while cleaning out any expired entries
 	 */
-	expiry_cb(&cache->cache.sul);
+	if (!nsc_in_memory(cache)) {
+		lws_cache_lock(&cache->cache);
+		nsc_sweep(cache, 0);
+		lws_cache_unlock(&cache->cache);
+	}
 
 	lwsl_info("%s: create %s\n", __func__, info->name ? info->name : "?");
 
@@ -1279,7 +1762,12 @@ lws_cache_nscookiejar_expunge(struct lws_cache_ttl_lru *_c)
 	if (!cache || nsc_in_memory(cache))
 		return 0;
 
+	nsc_drop_changes(cache);
+
 	r = nsc_unlink(cache->cache.info.u.nscookiejar.filepath);
+	if (r && errno == ENOENT)
+		/* there is none until a cookie is set */
+		r = 0;
 	if (r)
 		lwsl_warn("%s: failed to unlink %s\n", __func__,
 				cache->cache.info.u.nscookiejar.filepath);
@@ -1294,6 +1782,9 @@ lws_cache_nscookiejar_destroy(struct lws_cache_ttl_lru **_pc)
 
 	if (!cache)
 		return;
+
+	nsc_sync(cache, 0);
+	nsc_drop_changes(cache);
 
 	lws_sul_cancel(&cache->cache.sul);
 

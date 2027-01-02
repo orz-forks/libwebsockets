@@ -397,6 +397,26 @@ lws_cache_destroy(struct lws_cache_ttl_lru **cache);
 LWS_VISIBLE LWS_EXTERN int
 lws_cache_expunge(struct lws_cache_ttl_lru *cache);
 
+/**
+ * lws_cookie_jar_sync() - write what the cookie jar file does not have yet
+ *
+ * \param cx: the lws context with the cookie jar
+ * \param max_ms: how long to wait if another process is changing the file
+ *
+ * If another process is changing the cookie jar file when a cookie is set or
+ * removed, that is done from the event loop a moment later.  Call this when there
+ * is no later, ie, before you destroy the context or exit.  Destroying the context
+ * only tries it once, without waiting.
+ *
+ * It blocks for up to \p max_ms, but not if there is nothing to write or if it
+ * failed for another reason.
+ *
+ * Returns 0 if the file is up to date, 1 if another process is still changing it,
+ * or -1 if it can't be written.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_cookie_jar_sync(struct lws_context *cx, unsigned int max_ms);
+
 LWS_VISIBLE LWS_EXTERN_FOR_DATA const struct lws_cache_ops lws_cache_ops_heap;
 LWS_VISIBLE LWS_EXTERN_FOR_DATA const struct lws_cache_ops lws_cache_ops_nscookiejar;
 LWS_VISIBLE LWS_EXTERN_FOR_DATA const struct lws_cache_ops lws_cache_ops_blob;

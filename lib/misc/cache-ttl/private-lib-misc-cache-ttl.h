@@ -106,7 +106,11 @@ typedef struct lws_cache_ttl_lru_heap {
 typedef struct lws_cache_nscookiejar {
 	lws_cache_ttl_lru_t		cache;
 
+	lws_dll2_owner_t		changes;
+	/**< nsc_change_t that the file does not have yet, newest first */
 	lws_usec_t			earliest_expiry;
+	lws_usec_t			retry_us;
+	/**< 0, or how long the sul waits before it tries the file again */
 } lws_cache_nscookiejar_t;
 
 void

@@ -1098,24 +1098,29 @@ cdone:
 /*
  * The jar is rewritten and scanned synchronously on the event loop, so it is
  * bounded: a host keeps at most 50 cookies and the jar at most its max_items
- * lines, the oldest going first.  And the event loop never waits for the jar
- * lock: if another process holds it, a change just fails, and reading does not
- * need it.
+ * lines, the oldest going first.
  */
 
 static int
-nsc_jar_write(struct lws_cache_ttl_lru *l1, const char *host, const char *name)
+nsc_jar_write_value(struct lws_cache_ttl_lru *l1, const char *host,
+		    const char *name, const char *value)
 {
 	char line[128], key[96];
 
 	lws_snprintf(line, sizeof(line), "%s\tFALSE\t/\tTRUE\t4000000000\t"
-		     "%s\tvalue", host, name);
+		     "%s\t%s", host, name, value);
 	lws_snprintf(key, sizeof(key), "%s|/|%s", host, name);
 
 	return lws_cache_write_through(l1, key, (const uint8_t *)line,
 				       strlen(line),
 				       lws_now_usecs() + LWS_US_PER_SEC * 10,
 				       NULL);
+}
+
+static int
+nsc_jar_write(struct lws_cache_ttl_lru *l1, const char *host, const char *name)
+{
+	return nsc_jar_write_value(l1, host, name, "value");
 }
 
 static int
@@ -1135,7 +1140,6 @@ test_nsc_limits(void)
 {
 	struct lws_cache_ttl_lru *l1 = NULL, *nsc = NULL;
 	char name[16], host[16];
-	lws_usec_t t;
 	int ret = 1, n;
 
 	lwsl_user("%s\n", __func__);
@@ -1183,46 +1187,144 @@ test_nsc_limits(void)
 
 	nsc_pair_destroy(&nsc, &l1);
 
-	/*
-	 * Somebody else holds the jar lock: fail to change it, don't wait.
-	 * What is in the jar can be read all the same.
-	 */
+	ret = 0;
 
-	if (nsc_pair_create("./cookies-busy.txt", 1, 0, &nsc, &l1) ||
-	    nsc_jar_write(l1, "host.com", "before") ||
-	    lws_plat_write_file("./cookies-busy.txt.LCK", "x", 1))
+cdone:
+	nsc_pair_destroy(&nsc, &l1);
+
+	if (ret)
+		lwsl_warn("%s: fail\n", __func__);
+
+	return ret;
+}
+
+/*
+ * The event loop never waits for the jar lock: if another process holds it, the
+ * changes are noted.  We see them at once, and the other users of the jar when
+ * the lock is gone, at the latest when we destroy our cache.  nsco / l1o stand for
+ * the other process.
+ */
+
+static int
+test_nsc_busy(void)
+{
+	struct lws_cache_ttl_lru *l1 = NULL, *nsc = NULL, *l1o = NULL,
+				 *nsco = NULL;
+	const char *jar = "./cookies-busy.txt", *lock = "./cookies-busy.txt.LCK";
+	const void *po;
+	char name[16];
+	lws_usec_t t;
+	int ret = 1, n;
+	size_t size;
+
+	lwsl_user("%s\n", __func__);
+	tests++;
+
+	if (nsc_pair_create(jar, 1, 0, &nsc, &l1) ||
+	    nsc_pair_create(jar, 0, 0, &nsco, &l1o) ||
+	    nsc_jar_write(l1, "a.com", "before") ||
+	    nsc_jar_write(l1, "a.com", "gone") ||
+	    nsc_jar_write(l1, "a.com", "older") ||
+	    nsc_jar_write(l1, "a.com", "removed"))
+		goto cdone;
+
+	for (n = 0; n < 45; n++) {
+		lws_snprintf(name, sizeof(name), "old%d", n);
+		if (nsc_jar_write(l1, "many.com", name) ||
+		    nsc_jar_write(l1, "other.com", name))
+			goto cdone;
+	}
+
+	if (lws_plat_write_file(lock, "x", 1))
 		goto cdone;
 
 	t = lws_now_usecs();
-	n = nsc_jar_write(l1, "host.com", "busy");
-	t = lws_now_usecs() - t;
 
-	if (!nsc_jar_has(nsc, "host.com", "before") ||
-	    nsc_jar_has(nsc, "host.com", "busy")) {
-		lwsl_err("%s: can't read the locked jar\n", __func__);
-		remove("./cookies-busy.txt.LCK");
-		goto cdone;
+	n = nsc_jar_write(l1, "a.com", "busy") ||
+	    lws_cache_item_remove(l1, "a.com|/|gone") ||
+	    nsc_jar_write(l1, "a.com", "brief") ||
+	    lws_cache_item_remove(l1, "a.com|/|brief") ||
+	    nsc_jar_write_value(l1, "a.com", "older", "ours") ||
+	    nsc_jar_write_value(l1, "a.com", "removed", "ours");
+	if (n || lws_now_usecs() - t > LWS_US_PER_SEC) {
+		lwsl_err("%s: %d, %dms\n", __func__, n,
+			 (int)((lws_now_usecs() - t) / LWS_US_PER_MS));
+		goto unlock;
 	}
 
-	if (remove("./cookies-busy.txt.LCK")) {
+	/* more than a host may have */
+
+	for (n = 0; n < 70; n++) {
+		lws_snprintf(name, sizeof(name), "new%d", n);
+		if (nsc_jar_write(l1, "many.com", name))
+			goto unlock;
+	}
+
+	if (!nsc_jar_has(l1, "a.com", "before") ||
+	    !nsc_jar_has(l1, "a.com", "busy") ||
+	    nsc_jar_has(l1, "a.com", "gone") ||
+	    nsc_jar_has(l1, "a.com", "brief")) {
+		lwsl_err("%s: we don't see our changes\n", __func__);
+		goto unlock;
+	}
+
+	if (!nsc_jar_has(nsco, "a.com", "before") ||
+	    nsc_jar_has(nsco, "a.com", "busy") ||
+	    !nsc_jar_has(nsco, "a.com", "gone")) {
+		lwsl_err("%s: the locked jar was changed\n", __func__);
+		goto unlock;
+	}
+
+	ret = 0;
+
+unlock:
+	if (remove(lock)) {
 		lwsl_err("%s: unable to remove our lock file\n", __func__);
+		ret = 1;
+	}
+	if (ret)
+		goto cdone;
+	ret = 1;
+
+	/* what the other one changes now is newer than what we have noted */
+
+	if (nsc_jar_write_value(l1o, "a.com", "older", "theirs") ||
+	    lws_cache_item_remove(l1o, "a.com|/|removed"))
+		goto cdone;
+
+	lws_cache_destroy(&l1);
+	lws_cache_destroy(&nsc);
+
+	if (!nsc_jar_has(nsco, "a.com", "before") ||
+	    !nsc_jar_has(nsco, "a.com", "busy") ||
+	    nsc_jar_has(nsco, "a.com", "gone") ||
+	    nsc_jar_has(nsco, "a.com", "brief")) {
+		lwsl_err("%s: the changes are lost\n", __func__);
 		goto cdone;
 	}
 
-	if (!n || t > LWS_US_PER_SEC) {
-		lwsl_err("%s: busy jar: %d, %dms\n", __func__, n,
-			 (int)(t / LWS_US_PER_MS));
+	if (!nsc_jar_has(nsco, "many.com", "new69") ||
+	    !nsc_jar_has(nsco, "many.com", "new20") ||
+	    nsc_jar_has(nsco, "many.com", "new19") ||
+	    nsc_jar_has(nsco, "many.com", "old44") ||
+	    !nsc_jar_has(nsco, "other.com", "old44") ||
+	    !nsc_jar_has(nsco, "other.com", "old0")) {
+		lwsl_err("%s: per-host limit\n", __func__);
 		goto cdone;
 	}
 
-	if (nsc_jar_write(l1, "host.com", "notbusy") ||
-	    !nsc_jar_has(nsc, "host.com", "notbusy"))
+	if (lws_cache_item_get(nsco, "a.com|/|older", &po, &size) ||
+	    size < 6 || memcmp((const char *)po + size - 6, "theirs", 6) ||
+	    nsc_jar_has(nsco, "a.com", "removed")) {
+		lwsl_err("%s: a newer change was undone\n", __func__);
 		goto cdone;
+	}
 
 	ret = 0;
 
 cdone:
 	nsc_pair_destroy(&nsc, &l1);
+	nsc_pair_destroy(&nsco, &l1o);
 
 	if (ret)
 		lwsl_warn("%s: fail\n", __func__);
@@ -1265,6 +1367,8 @@ int main(int argc, const char **argv)
 	if (test_nsc_long_fields())
 		fail++;
 	if (test_nsc_limits())
+		fail++;
+	if (test_nsc_busy())
 		fail++;
 	if (test_nsc_long_lookup_keys())
 		fail++;

@@ -1730,7 +1730,13 @@ lws_client_restart_queued(struct lws *wsi, char pipeline)
 #else
 					   NULL;
 #endif
-	lws_usec_t us = 1;
+	/*
+	 * Not from 1: the app may just have been told that the server refused
+	 * others, that came before these (lws_wsi_mux_goaway()), and have them go
+	 * again in 1us.  They are to go first also if the clock reads the same as
+	 * then, and on windows it only moves every 16ms.
+	 */
+	lws_usec_t us = 2;
 
 	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 			lws_dll2_get_head(&wsi->dll2_cli_txn_queue_owner)) {

@@ -1395,7 +1395,8 @@ lws_get_close_payload(struct lws *wsi);
  *
  * Renders, eg, "peer closed", "peer hung up", "rx failed, errno 104",
  * "tx failed, errno 32", "peer closed without tls close_notify",
- * "timed out, pending timeout 3", "no reply to validity ping", "peer sent ws
+ * "timed out, pending timeout 3", "no reply to validity ping", "HTTP/3 protocol
+ * error 261" when the peer did what the protocol does not allow, "peer sent ws
  * close, status 1001", or "closing with ws status 1002", when lws, or the
  * protocol with lws_close_reason(), closed it giving a ws status.  A stream
  * takes its connection's cause when the connection closes under it.  When

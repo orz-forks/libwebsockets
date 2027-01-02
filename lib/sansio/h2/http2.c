@@ -1134,6 +1134,23 @@ lws_h2_goaway(struct lws *wsi, uint32_t err, const char *reason)
 	 */
 
 	h2n->goaway_queued = 1;
+	lws_wsi_close_cause_set(wsi, err == H2_ERR_INTERNAL_ERROR ?
+					"internal HTTP/2 error" :
+					"HTTP/2 protocol error",
+				(int)err);
+#if defined(LWS_WITH_CLIENT)
+	/*
+	 * The socket is full, eg, of an upload the peer reads no more of: the
+	 * GOAWAY may never go, and nothing else would end the connection.  Then
+	 * only its close tells the peer, and who made the requests on it hears
+	 * of it now
+	 */
+	if (lwsi_role_client(wsi) && lws_send_pipe_choked(wsi)) {
+		lws_wsi_close(wsi, LWS_TO_KILL_ASYNC);
+
+		return 0;
+	}
+#endif
 
 	pps = lws_h2_new_pps(LWS_H2_PPS_GOAWAY);
 	if (!pps)

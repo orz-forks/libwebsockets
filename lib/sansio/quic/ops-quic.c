@@ -5028,6 +5028,46 @@ lws_quic_queue_connection_close(struct lws *nwsi, uint64_t err_code,
 
 }
 
+/*
+ * What the user hears of a connection we close over an error, followed by its
+ * code (RFC 9000 20.1, RFC 9114 8.1, RFC 9204 6): what the peer did that it may
+ * not, or what we don't take of it.  The cause must be a static string.
+ */
+static const char *
+lws_quic_error_cause(uint64_t err_code, int is_app_error)
+{
+	if (is_app_error)
+		return err_code == LWS_H3_INTERNAL_ERROR ?
+				"internal HTTP/3 error" :
+				"HTTP/3 protocol error";
+
+	return err_code == LWS_QUIC_ERR_INTERNAL_ERROR ?
+				"internal QUIC error" : "QUIC protocol error";
+}
+
+/*
+ * Is there a CONNECTION_CLOSE of ours that did not go out yet?  Other frames may
+ * have joined it: a server's streams go on writing until the connection is gone
+ */
+static int
+lws_quic_connection_close_waits(struct lws_quic_netconn *qn)
+{
+	int level;
+
+	for (level = 0; level < LWS_QUIC_LEVEL_COUNT; level++)
+		lws_start_foreach_dll(struct lws_dll2 *, d,
+				lws_dll2_get_head(&qn->pending_tx[level])) {
+			struct lws_quic_tx_frame *f = lws_container_of(d,
+						struct lws_quic_tx_frame, list);
+
+			if (f->type == LWS_QUIC_FT_CONNECTION_CLOSE ||
+			    f->type == LWS_QUIC_FT_CONNECTION_CLOSE_APP)
+				return 1;
+		} lws_end_foreach_dll(d);
+
+	return 0;
+}
+
 void
 lws_quic_enter_closing_state(struct lws *wsi, uint64_t err_code, uint64_t frame_type, int is_app_error)
 {
@@ -5049,23 +5089,41 @@ lws_quic_enter_closing_state(struct lws *wsi, uint64_t err_code, uint64_t frame_
 
 	qn->is_closing = 1;
 	qn->conn_close_err = err_code;
-#if defined(LWS_WITH_CLIENT)
-	/*
-	 * It lives on for the CONNECTION_CLOSE to go, but takes no new
-	 * request: one joining it now would never be sent, and none is kept
-	 * warm on it either (lws_vhost_active_conns(),
-	 * lws_wsi_mux_client_idle_check())
-	 */
-	if (!qn->is_server)
-		nwsi->keepalive_rejected = 1;
-#endif
 
 	lwsl_wsi_warn(nwsi, "QUIC: Entering Closing State (err 0x%llx)", (unsigned long long)err_code);
 
 	lws_quic_queue_connection_close(nwsi, err_code, frame_type,
 					is_app_error);
+	lws_wsi_close_cause_set(nwsi, lws_quic_error_cause(err_code, is_app_error),
+				(int)err_code);
 
-	/* Wait 3 seconds, then drop the socket */
+#if defined(LWS_WITH_CLIENT)
+	if (!qn->is_server) {
+		/*
+		 * Nothing that is on it can complete any more, and who made the
+		 * requests is to hear that now.  The closing state is there to
+		 * answer what the peer still sends, but our socket goes with
+		 * the connection, so none of that reaches us: RFC 9000 10.2
+		 * lets us end the state at once then.
+		 *
+		 * Not from here, in the middle of an rx pass.  No new request
+		 * joins it meanwhile, and none is kept warm on it
+		 * (lws_vhost_active_conns(), lws_wsi_mux_client_idle_check()).
+		 * The close sends the CONNECTION_CLOSE, if it did not go yet,
+		 * see rops_close_kill_connection_quic().
+		 */
+		nwsi->keepalive_rejected = 1;
+		lws_wsi_close(nwsi, LWS_TO_KILL_ASYNC);
+
+		return;
+	}
+#endif
+
+	/*
+	 * A server's socket stays, for its other connections: what this peer
+	 * sent before he hears of it is still to be recognized and dropped.
+	 * Wait 3 seconds, then drop the connection
+	 */
 	lws_set_timeout(nwsi, PENDING_TIMEOUT_KILLED_BY_SSL_INFO, 3);
 	lws_callback_on_writable(nwsi);
 }
@@ -5267,6 +5325,15 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 				cc_held = 1;
 			}
 		}
+
+		/*
+		 * Nor is a CONNECTION_CLOSE (RFC 9002 3), and the ACKs that
+		 * would make room for it are not read any more.  Only until it
+		 * went: what else a closing connection has is held as ever
+		 */
+		if (cc_held && qn->is_closing &&
+		    lws_quic_connection_close_waits(qn))
+			cc_held = 0;
 
 		if (cc_held && !ack_due)
 			return LWS_TX_WAIT;
@@ -8126,6 +8193,16 @@ rops_close_kill_connection_quic(struct lws *wsi, enum lws_close_status reason)
 		if (sow && !lwsi_skt_unusable(sow))
 			rops_close_via_role_protocol_quic(wsi, reason);
 	}
+
+	/*
+	 * Closing over an error, a client connection ends before its turn to
+	 * write, see lws_quic_enter_closing_state(): its CONNECTION_CLOSE goes
+	 * now, the once.  The wsi is marked as not to be written to, like
+	 * anything a timeout closes, but there is nothing wrong with its socket
+	 */
+	if (qn && qn->nwsi == wsi && !qn->is_server && qn->is_closing &&
+	    lws_quic_connection_close_waits(qn))
+		lws_io_tx_now(wsi);
 
 	/* a listener's replies not yet sent */
 	lws_quic_replies_destroy(wsi);

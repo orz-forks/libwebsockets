@@ -605,6 +605,8 @@ lws_quic_rx_fin_h3(struct lws *nwsi, struct lws *wsi_child,
 			/* nothing, or only interim responses, came before it */
 			lws_wsi_close_cause_set(wsi_child,
 						"stream ended with no response", 0);
+			/* as for a reset, there is nothing to wait for */
+			lwsi_set_skt_unusable(wsi_child, 1);
 			lws_close_free_wsi(wsi_child, LWS_CLOSE_STATUS_NOSTATUS,
 					   "quic client stream fin");
 		} else {
@@ -1615,6 +1617,17 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 				lws_wsi_close_cause_set(wsi_child,
 					"peer reset stream, error",
 					(int)app_err_code);
+#if defined(LWS_ROLE_H3) && defined(LWS_WITH_CLIENT)
+				/*
+				 * The response will not come: don't keep who
+				 * asked for it waiting until the peer
+				 * acknowledged the request, or took the rest of
+				 * an upload
+				 */
+				if (lwsi_role_client(wsi_child) &&
+				    lws_quic_stream_is_h3(wsi_child))
+					lwsi_set_skt_unusable(wsi_child, 1);
+#endif
 				lws_close_free_wsi(wsi_child, LWS_CLOSE_STATUS_ABNORMAL_CLOSE, "quic reset stream");
 			}
 			if (over)

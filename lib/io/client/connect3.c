@@ -42,6 +42,10 @@
  * Leaving this to POLLOUT to retry which is the way for Posix
  * platforms instead on win32 causes event-loop busywaiting
  * so for win32 we manage the retry interval directly with the sul.
+ *
+ * That is so for our own event loop.  An event lib is told to wait for
+ * POLLOUT as well, and usually hears it first: the clock our suls go by only
+ * moves every 16ms.  The sul still starts the next address early then.
  */
 
 void
@@ -1628,7 +1632,6 @@ ads_known:
 			goto conn_good;
 #endif
 
-#if !defined(WIN32)
 		/*
 		 * POSIX platforms must do specifically a POLLOUT poll to hear
 		 * about the connect completion as a POLLOUT event.
@@ -1640,11 +1643,18 @@ ads_known:
 		 * __insert_wsi_socket_into_fds() seeded, the POLLOUT lands on
 		 * the primary socket instead, and the racing connect can never
 		 * be seen to have completed (only to have failed, via POLLERR).
+		 *
+		 * On Windows, only an event lib can do that: our own loop takes
+		 * any socket that asks for POLLOUT for writeable, and would spin,
+		 * see _lws_plat_service_tsi().
 		 */
 
-		if (lws_change_pollfd(wsi, 0, LWS_POLLOUT))
-			goto try_next_dns_result_fds;
+		if (
+#if defined(WIN32)
+		    wsi->a.context->event_loop_ops->io &&
 #endif
+		    lws_change_pollfd(wsi, 0, LWS_POLLOUT))
+			goto try_next_dns_result_fds;
 
 		if (is_parallel) {
 			/* restore swap */

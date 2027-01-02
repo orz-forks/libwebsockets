@@ -533,7 +533,7 @@ lws_socket_bind(struct lws_vhost *vhost, struct lws *wsi,
 
 		memset(&serv_addr6, 0, sizeof(serv_addr6));
 		serv_addr6.sin6_family = AF_INET6;
-		if (iface) {
+		if (iface && lws_parse_scoped_address(iface, &serv_addr6)) {
 			m = interface_to_sa(vhost, iface,
 				    (struct sockaddr_in *)v, (unsigned int)n, 1);
 			if (m == LWS_ITOSA_NOT_USABLE) {
@@ -546,14 +546,14 @@ lws_socket_bind(struct lws_vhost *vhost, struct lws *wsi,
 						   iface);
 				return m;
 			}
-#if defined(LWS_PLAT_FREERTOS)
 			serv_addr6.sin6_scope_id = (uint32_t)
 					lws_get_addr_scope(wsi, iface);
-#else
-			serv_addr6.sin6_scope_id = (unsigned int)htonl((uint32_t)
-					lws_get_addr_scope(wsi, iface));
-#endif
 		}
+#if defined(LWS_PLAT_FREERTOS)
+		else if (iface && !serv_addr6.sin6_scope_id)
+			serv_addr6.sin6_scope_id = (uint32_t)
+					lws_get_addr_scope(wsi, iface);
+#endif
 
 		serv_addr6.sin6_port = (uint16_t)htons((uint16_t)port);
 		break;
@@ -1007,6 +1007,39 @@ lws_get_addr_scope(struct lws *wsi, const char *ifname_or_ipaddr)
 #endif
 
 	return scope;
+}
+
+int
+lws_parse_scoped_address(const char *ads, struct sockaddr_in6 *sa6)
+{
+	const char *zone = strchr(ads, '%');
+	char unzoned[INET6_ADDRSTRLEN];
+	uint8_t a[16];
+
+	if (zone) {
+		if (!zone[1] ||
+		    lws_ptr_diff_size_t(zone, ads) >= sizeof(unzoned))
+			return 1;
+
+		lws_strnncpy(unzoned, ads, lws_ptr_diff_size_t(zone, ads),
+			     sizeof(unzoned));
+		ads = unzoned;
+	}
+
+	if (lws_parse_numeric_address(ads, a, sizeof(a)) != 16)
+		return 1;
+
+	memset(sa6, 0, sizeof(*sa6));
+	sa6->sin6_family = AF_INET6;
+	memcpy(&sa6->sin6_addr, a, sizeof(a));
+	if (zone)
+#if defined(WIN32)
+		sa6->sin6_scope_id = (unsigned int)atoi(zone + 1);
+#else
+		sa6->sin6_scope_id = if_nametoindex(zone + 1);
+#endif
+
+	return 0;
 }
 #endif
 

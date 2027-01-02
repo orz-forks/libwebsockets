@@ -90,6 +90,20 @@ lws_socket_bind_random_port(struct lws_context *cx, lws_sockfd_type sockfd,
 unsigned long
 lws_get_addr_scope(struct lws *wsi, const char *ipaddr);
 
+/*
+ * A numeric ipv6 address that may be followed by the zone it is in (RFC4007
+ * 11), as a link-local one needs: eg, "fe80::1%eth0", or "fe80::1%12" on
+ * windows, where the zone is the index of the interface.
+ * lws_parse_numeric_address() refuses those with a zone.
+ *
+ * Returns 0 and sets the family, address and scope of sa6 if ads is one.  The
+ * scope is 0 if there is no zone, or no such interface.  What the kernel then
+ * makes of a link-local address is up to it: most refuse to bind it, windows
+ * finds the interface itself.
+ */
+int
+lws_parse_scoped_address(const char *ads, struct sockaddr_in6 *sa6);
+
 #endif
 lws_handling_result_t
 lws_rx_pump(struct lws_context_per_thread *pt, struct lws *wsi,

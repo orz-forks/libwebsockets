@@ -26,6 +26,16 @@ The test lowers `RLIMIT_NOFILE` and uses up the fds, then:
    and still retry it after the first retry's `socket()` fails as well (the
    `listenskt` fault), so a client can connect to it once fds are available.
 
+ - **zoned**: creates a vhost whose iface is an ipv6 address and its interface,
+   eg, `fe80::1%eth0`.  It must listen on that address, and a udp socket must
+   bind to it.  It uses a link-local address, which can't be bound without the
+   interface, or `::1` if the machine has none.  Skipped without
+   `LWS_WITH_IPV6`.
+
+ - **name6** (linux only): creates a vhost whose iface is the name of that
+   interface, with ipv4 disabled.  It must listen, also if the only ipv6 address
+   of the interface is link-local.
+
 The `plat_periodic_ms` fault injection range makes the periodic check run
 every 200ms instead of every 30s.
 

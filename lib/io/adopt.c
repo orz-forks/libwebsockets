@@ -1083,6 +1083,7 @@ lws_create_adopt_udp2(struct lws *wsi, const char *ads,
 		if (r->ai_family == AF_INET6) {
 			dest.sa6.sin6_family = AF_INET6;
 			memcpy(&dest.sa6.sin6_addr, &((struct sockaddr_in6 *)r->ai_addr)->sin6_addr, sizeof(struct in6_addr));
+			dest.sa6.sin6_scope_id = ((struct sockaddr_in6 *)r->ai_addr)->sin6_scope_id;
 		}
 #endif
 	} else {
@@ -1281,8 +1282,16 @@ lws_create_adopt_udp_tsi(struct lws_vhost *vhost, const char *ads, int port,
 #if !defined(LWS_WITH_SYS_ASYNC_DNS)
 	{
 		struct addrinfo *r, h;
+#if defined(LWS_WITH_IPV6)
+		struct sockaddr_in6 sa6;
+#endif
 		uint8_t na[16];
 		char buf[16];
+		int zoned = 0; /* libc takes these, eg, "fe80::1%eth0" */
+
+#if defined(LWS_WITH_IPV6)
+		zoned = ads && !lws_parse_scoped_address(ads, &sa6);
+#endif
 
 		memset(&h, 0, sizeof(h));
 		h.ai_family = AF_UNSPEC;    /* Allow IPv4 or IPv6 */
@@ -1293,7 +1302,8 @@ lws_create_adopt_udp_tsi(struct lws_vhost *vhost, const char *ads, int port,
 		 * address whichever resolver lws has: libc's AF_UNSPEC answer
 		 * puts ::1 first.  An address, or none, is taken as it is.
 		 */
-		if (ads && lws_parse_numeric_address(ads, na, sizeof(na)) < 0)
+		if (ads && !zoned &&
+		    lws_parse_numeric_address(ads, na, sizeof(na)) < 0)
 #if defined(LWS_WITH_IPV4)
 			h.ai_family = wsi->io->ipv4 ? AF_INET : AF_INET6;
 #else
@@ -1308,7 +1318,7 @@ lws_create_adopt_udp_tsi(struct lws_vhost *vhost, const char *ads, int port,
 		h.ai_flags |= AI_ADDRCONFIG;
 #endif
 
-		if (ads && lws_host_is_ambiguous_numeric(ads)) {
+		if (ads && !zoned && lws_host_is_ambiguous_numeric(ads)) {
 			/* eg, "012.0.0.1", which libc reads as 10.0.0.1 */
 			lwsl_cx_warn(vhost->context,
 				     "refusing ambiguous numeric host");

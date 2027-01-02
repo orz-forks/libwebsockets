@@ -29,6 +29,15 @@
  *    still be retried after its first retry's socket() fails too (by fault
  *    injection), listening once an fd is available.
  *
+ *  - zoned: iface is an ipv6 address and its interface, eg, "fe80::1%eth0":
+ *    the vhost must listen on that address, and a udp socket bind to it.  It
+ *    uses a link-local address, which can't be bound without the interface, or
+ *    ::1 if this machine has none.
+ *
+ *  - name6 (linux): iface is the name of that interface, with ipv4 disabled.
+ *    The vhost must listen on an ipv6 address of it, also if that's only the
+ *    link-local one.
+ *
  * Fault injection shortens the periodic check from 30s to 200ms.
  */
 
@@ -42,6 +51,8 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <net/if.h>
+#include <ifaddrs.h>
 
 #define IFB_NOFILE		128	/* soft fd limit while we exhaust them */
 #define IFB_TIMEOUT_S		5
@@ -200,6 +211,134 @@ ifb_case_refused(struct lws_context_creation_info *info)
 	return !!vh;
 }
 
+#if defined(LWS_WITH_IPV6)
+
+/* returns 0 if fd is bound to the address and scope of \p want */
+
+static int
+ifb_check_bound6(const char *what, lws_sockfd_type fd,
+		 const struct sockaddr_in6 *want)
+{
+	struct sockaddr_in6 sin6;
+	socklen_t len = sizeof(sin6);
+	int link_local = IN6_IS_ADDR_LINKLOCAL(&want->sin6_addr);
+
+	memset(&sin6, 0, sizeof(sin6));
+	if (getsockname(fd, (struct sockaddr *)&sin6, &len) ||
+	    sin6.sin6_family != AF_INET6 || !sin6.sin6_port ||
+	    memcmp(&sin6.sin6_addr, &want->sin6_addr, sizeof(sin6.sin6_addr)) ||
+	    (link_local && sin6.sin6_scope_id != want->sin6_scope_id)) {
+		lwsl_err("zoned: FAIL: %s not bound to the address\n", what);
+		return 1;
+	}
+
+	return 0;
+}
+
+static int
+ifb_case_zoned(struct lws_context_creation_info *info)
+{
+	char ads[INET6_ADDRSTRLEN], iface[INET6_ADDRSTRLEN + IF_NAMESIZE + 1];
+	struct ifaddrs *ifa, *i, *found = NULL;
+	const struct sockaddr_in6 *sin6;
+	struct lws_vhost *vh;
+	int fd, r = 1;
+#if defined(LWS_WITH_UDP)
+	struct lws *wsi;
+#endif
+
+	if (getifaddrs(&ifa)) {
+		lwsl_err("zoned: getifaddrs: errno %d\n", errno);
+		return 1;
+	}
+
+	for (i = ifa; i; i = i->ifa_next) {
+		if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET6)
+			continue;
+		sin6 = (const struct sockaddr_in6 *)i->ifa_addr;
+		if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
+			found = i;
+			break;
+		}
+		if (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr))
+			found = i;
+	}
+
+	if (!found) {
+		lwsl_user("=== zoned: SKIP (no ipv6) ===\n");
+		r = 0;
+		goto bail;
+	}
+
+	sin6 = (const struct sockaddr_in6 *)found->ifa_addr;
+	inet_ntop(AF_INET6, &sin6->sin6_addr, ads, sizeof(ads));
+	lws_snprintf(iface, sizeof(iface), "%s%%%s", ads, found->ifa_name);
+	lwsl_user("=== zoned: iface %s ===\n", iface);
+
+	info->vhost_name	= "zoned";
+	info->iface		= iface;
+	info->port		= 0;
+
+	/* the listen socket is going to take the lowest free fd */
+	fd = open("/dev/null", O_RDONLY);
+	if (fd < 0)
+		goto bail;
+	close(fd);
+
+	vh = lws_create_vhost(context, info);
+	if (!vh || lws_get_vhost_listen_port(vh) <= 0) {
+		lwsl_err("zoned: FAIL: the vhost is not listening\n");
+		goto bail;
+	}
+	r = ifb_check_bound6("the vhost is", fd, sin6);
+
+#if defined(LWS_WITH_UDP)
+	wsi = lws_create_adopt_udp(vh, iface, 0, LWS_CAUDP_BIND, "http", NULL,
+				   NULL, NULL, NULL, NULL);
+	if (!wsi) {
+		lwsl_err("zoned: FAIL: can't bind a udp socket\n");
+		r = 1;
+	} else
+		r |= ifb_check_bound6("the udp socket is",
+				      lws_get_socket_fd(wsi), sin6);
+#endif
+
+	/* iface is on our stack */
+	lws_vhost_destroy(vh);
+
+	lwsl_user("zoned: %s\n", r ? "FAIL" : "PASS");
+
+#if defined(__linux__)
+	{
+		uint64_t options = info->options;
+		int bad;
+
+		lwsl_user("=== name6: iface %s ===\n", found->ifa_name);
+
+		info->vhost_name	= "name6";
+		info->iface		= found->ifa_name;
+		info->options |= LWS_SERVER_OPTION_DISABLE_IPV4;
+		vh = lws_create_vhost(context, info);
+		info->options = options;
+
+		bad = !vh || lws_get_vhost_listen_port(vh) <= 0;
+		if (vh)
+			/* the name goes away with ifa */
+			lws_vhost_destroy(vh);
+
+		lwsl_user("name6: %s\n", bad ?
+			  "FAIL: the vhost is not listening" : "PASS");
+		r |= bad;
+	}
+#endif
+
+bail:
+	freeifaddrs(ifa);
+
+	return r;
+}
+#endif
+
 /*
  * The deferred case listens once the periodic check retried it enough:
  * confirm a client can connect to it on 127.0.0.1
@@ -293,6 +432,10 @@ int main(int argc, const char **argv)
 
 	/* let the context do what it does on its first service pass */
 	lws_service(context, 0);
+
+#if defined(LWS_WITH_IPV6)
+	failed |= ifb_case_zoned(&info);
+#endif
 
 	/* few enough fds that we can use them all up */
 	if (getrlimit(RLIMIT_NOFILE, &rl)) {

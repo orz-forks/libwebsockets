@@ -894,10 +894,17 @@ _lws_vhost_init_server(const struct lws_context_creation_info *info,
 	 */
 
 	if (vhost->iface) {
+#if defined(LWS_WITH_IPV6)
+		struct sockaddr_in6 zoned;
+#endif
 		uint8_t buf[16];
 		int q;
 
 		q = lws_parse_numeric_address(vhost->iface, buf, sizeof(buf));
+#if defined(LWS_WITH_IPV6)
+		if (q < 0 && !lws_parse_scoped_address(vhost->iface, &zoned))
+			q = 16;
+#endif
 
 		if (q == 4) {
 #if defined(LWS_WITH_IPV4)

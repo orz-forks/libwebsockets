@@ -2715,6 +2715,11 @@ __lws_async_dns_query(struct lws_context *context, int tsi, const char *name,
 	/* room for several hosts-file / numeric matches, 16B each */
 	uint8_t ads[LWS_ADNS_HOSTS_MAX_MATCHES * 16];
 	uint8_t ads_lens[LWS_ADNS_HOSTS_MAX_MATCHES];
+	lws_usec_t ttl = 3600ll * LWS_US_PER_SEC;
+#if defined(LWS_WITH_IPV6)
+	struct sockaddr_in6 zoned;
+	uint32_t scope = 0;
+#endif
 	int matches = 0;
 	char *p;
 	int m = 0;
@@ -2819,6 +2824,15 @@ __lws_async_dns_query(struct lws_context *context, int tsi, const char *name,
 
 	if ((qtype & 0xff) == LWS_ADNS_RECORD_A || (qtype & 0xff) == LWS_ADNS_RECORD_AAAA) {
 		m = lws_parse_numeric_address(name, ads, 16);
+#if defined(LWS_WITH_IPV6)
+		if (m < 0 && !lws_parse_scoped_address(name, &zoned)) {
+			memcpy(ads, &zoned.sin6_addr, 16);
+			scope = zoned.sin6_scope_id;
+			m = 16;
+			/* the interface may have another index next time */
+			ttl = 1;
+		}
+#endif
 		if (m < 0 && lws_host_is_ambiguous_numeric(name)) {
 			/*
 			 * Eg, "012.0.0.1": libc would make 10.0.0.1 of it,
@@ -2932,6 +2946,7 @@ __lws_async_dns_query(struct lws_context *context, int tsi, const char *name,
 				ai->ai_addr = (struct sockaddr *)&sa46->sa6;
 				memcpy(&sa46->sa6.sin6_addr,
 				       ads + (size_t)m * 16, 16);
+				sa46->sa6.sin6_scope_id = scope;
 			}
 #endif
 
@@ -2950,8 +2965,7 @@ __lws_async_dns_query(struct lws_context *context, int tsi, const char *name,
 		lws_strncpy(tmq.name + DNS_MAX, name, DNS_MAX);
 
 		lws_dll2_add_head(&c->list, &dns->cached);
-		lws_sul_schedule(context, 0, &c->sul, sul_cb_expire,
-				 3600ll * LWS_US_PER_SEC);
+		lws_sul_schedule(context, 0, &c->sul, sul_cb_expire, ttl);
 
 		lws_adns_dump(dns);
 

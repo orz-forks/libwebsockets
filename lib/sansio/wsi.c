@@ -2914,6 +2914,11 @@ lws_wsi_mux_refused(struct lws *w)
  * Those above it has not processed, nor will it, and the same goes for any that
  * has not gone out yet (RFC 9113 6.8, RFC 9114 5.2).
  *
+ * Those that wait for a stream were never the server's to refuse: they look for
+ * another connection to share.  An app that is told of a refusal may well give a
+ * request that had some a connection of its own, and with a server that takes so
+ * many on each connection, all that wait would have several before their turn.
+ *
  * A quic server that ends the connection before its handshake is complete has
  * said the same of every request: then refused_sid is 0.
  *
@@ -2922,7 +2927,6 @@ lws_wsi_mux_refused(struct lws *w)
 int
 lws_wsi_mux_goaway(struct lws *nwsi, uint64_t refused_sid)
 {
-	struct lws_dll2 *q;
 	struct lws *found;
 
 	nwsi->peer_goaway = 1;
@@ -2955,12 +2959,8 @@ lws_wsi_mux_goaway(struct lws *nwsi, uint64_t refused_sid)
 			lws_wsi_mux_refused(found);
 	} while (found);
 
-	/* ... and the ones waiting for a stream */
-	while ((q = lws_dll2_get_head(&nwsi->dll2_cli_txn_queue_owner))) {
-		lws_dll2_remove(q);
-		lws_wsi_mux_refused(lws_container_of(q, struct lws,
-						     dll2_cli_txn_queue));
-	}
+	/* after those, that came before them and may go again as well */
+	lws_client_conn_over(nwsi);
 
 	return !lws_wsi_mux_has_request_stream(nwsi);
 }
@@ -2973,6 +2973,14 @@ int lws_wsi_mux_apply_queue(struct lws *wsi) {
 		 * Eg, the app gave the connection up just before it was ready:
 		 * it closes next, and streams on it with it.  Those that stay
 		 * queued can go elsewhere, see lws_client_given_up().
+		 */
+		return 0;
+
+	if (wsi->peer_goaway)
+		/*
+		 * The server takes no more streams.  A stream it refused closes
+		 * now and leaves room, but whatever took that would be refused
+		 * as well: see lws_wsi_mux_goaway().
 		 */
 		return 0;
 

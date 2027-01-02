@@ -113,6 +113,10 @@ are streams already, but of which nothing was sent, are closed with it:
 `lws_h2_get_peer_rst_status()` says `H2_ERR_REFUSED_STREAM`, so the user code can
 send them again whatever they ask for.
 
+The same goes for a GOAWAY without an error, on h2 or h3: those still queued look for
+another connection to share.  The streams that it says the server did not process are
+closed, with that status, and nothing queued takes their place.
+
 An h3 connection is queued on in the same way while quic's handshake is under way,
 if the request that opens it set `LCCSCF_PIPELINE` too.  If quic does not come up,
 that request starts over on tcp.  Whenever an h3 connection ends, also before it was

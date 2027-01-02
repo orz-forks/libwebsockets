@@ -571,12 +571,29 @@ struct lws_quic_reply {
  * RFC 9000 10.3: a Stateless Reset is no shorter than 21 bytes, 5 that look
  * like a short header and the token, and lws sends one no longer than 43, the
  * size the RFC has it shrink below, nor more than LWS_QUIC_SR_PER_SEC a
- * second from a listener
+ * second from a listener.  After a restart each client that was connected needs
+ * one, so it is not few; it comes to 44KB/s at the most
  */
 #define LWS_QUIC_SR_TOKEN_LEN	16
 #define LWS_QUIC_SR_MIN		21
 #define LWS_QUIC_SR_MAX		43
-#define LWS_QUIC_SR_PER_SEC	32
+#define LWS_QUIC_SR_PER_SEC	1024
+
+/*
+ * Whether the server still has our connection: a client that was sent what may
+ * be a Stateless Reset asks for the server's versions, which needs no
+ * connection, see lws_quic_server_lost_us()
+ */
+enum lws_quic_vn_state {
+	LWS_QUIC_VN_NONE,
+	LWS_QUIC_VN_TO_ASK,	/* goes with the next tx */
+	LWS_QUIC_VN_ASKED,
+	LWS_QUIC_VN_ANSWERED,
+};
+
+/* the question is an Initial's size, the least a server answers (RFC 9000 14.1) */
+#define LWS_QUIC_VN_LEN		1200
+#define LWS_QUIC_VN_CID_LEN	8
 
 /*
  * A 1-RTT packet that reached a server before its handshake completed, kept
@@ -1053,6 +1070,16 @@ struct lws_quic_netconn {
 	 * it (a Stateless Reset): a request it did not answer may go again
 	 */
 	uint8_t			peer_gone_graceful:1;
+	/*
+	 * client: what may be a Stateless Reset came, whose token we don't know,
+	 * and how our question if the server is there goes.  Both start again
+	 * when the server is heard
+	 */
+	uint8_t			sr_unknown:1;
+	uint8_t			vn_in_hand:1;	/* IO has the question */
+	uint8_t			vn_state;	/* enum lws_quic_vn_state */
+	uint8_t			vn_dcid[LWS_QUIC_VN_CID_LEN];
+	uint8_t			vn_scid[LWS_QUIC_VN_CID_LEN];
 	/* we sent an ack-eliciting packet since the peer's last one */
 	uint8_t			idle_tx_since_rx:1;
 

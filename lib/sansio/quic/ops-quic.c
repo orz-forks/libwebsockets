@@ -1695,16 +1695,104 @@ lws_quic_pto_requeue_app(struct lws_quic_netconn *qn)
 	return bytes;
 }
 
+#if defined(LWS_WITH_CLIENT)
+/*
+ * A server that was started again answers our packets with Stateless Resets, but
+ * usually has a new key for their tokens (RFC 9000 10.3.2), so they could be
+ * anyone's.  While a PTO says that it is silent as well, a packet of a reserved
+ * version (RFC 9000 6.3) asks, right behind the PTO's probe, if it is there: that
+ * needs no connection, and the Version Negotiation it is answered with repeats
+ * our connection IDs (RFC 8999 6), so it can't be forged without seeing them.  If
+ * that is answered and the probe still is not when the next PTO fires, the server
+ * has lost the connection.  One that is only busy answers neither.
+ *
+ * Returns nonzero if the connection was closed for it.
+ */
+static int
+lws_quic_server_lost_us(struct lws_quic_netconn *qn)
+{
+	struct lws *nwsi = qn->nwsi;
+
+	if (!qn->sr_unknown || !qn->handshake_done || qn->is_closing ||
+	    /* it may be the new address only, and we go back from that */
+	    qn->prefaddr_active)
+		return 0;
+
+	if (qn->vn_state == LWS_QUIC_VN_ANSWERED) {
+		lwsl_wsi_notice(nwsi, "the server lost the connection");
+		/* as if its reset had the right token */
+		qn->peer_gone_graceful = 1;
+		qn->is_closing = 1;
+		lws_close_free_wsi(nwsi, LWS_CLOSE_STATUS_NOSTATUS,
+				   "server lost the QUIC connection");
+
+		return 1;
+	}
+
+	/* requests made from now on need not fail with it */
+	nwsi->peer_silent = 1;
+
+	if (lws_get_random(nwsi->a.context, qn->vn_dcid, sizeof(qn->vn_dcid)) ==
+						sizeof(qn->vn_dcid) &&
+	    lws_get_random(nwsi->a.context, qn->vn_scid, sizeof(qn->vn_scid)) ==
+						sizeof(qn->vn_scid))
+		qn->vn_state = LWS_QUIC_VN_TO_ASK;
+
+	return 0;
+}
+
+static int
+lws_quic_vn_ask_tx(struct lws_quic_netconn *qn, uint8_t *buf, size_t max)
+{
+	uint8_t *p = buf;
+
+	if (qn->vn_state != LWS_QUIC_VN_TO_ASK || max < LWS_QUIC_VN_LEN)
+		return 0;
+
+	memset(buf, 0, LWS_QUIC_VN_LEN);
+	*p++ = 0xc0;
+	memset(p, 0x1a, 4);
+	p += 4;
+	*p++ = LWS_QUIC_VN_CID_LEN;
+	memcpy(p, qn->vn_dcid, LWS_QUIC_VN_CID_LEN);
+	p += LWS_QUIC_VN_CID_LEN;
+	*p++ = LWS_QUIC_VN_CID_LEN;
+	memcpy(p, qn->vn_scid, LWS_QUIC_VN_CID_LEN);
+
+	qn->vn_state = LWS_QUIC_VN_ASKED;
+	qn->vn_in_hand = 1;
+
+	return LWS_QUIC_VN_LEN;
+}
+
+static void
+lws_quic_vn_rx(struct lws_quic_netconn *qn, const struct lws_quic_cid *dcid,
+	       const struct lws_quic_cid *scid)
+{
+	/* our CIDs come back the other way round */
+	if (qn->vn_state == LWS_QUIC_VN_ASKED &&
+	    dcid->len == LWS_QUIC_VN_CID_LEN &&
+	    scid->len == LWS_QUIC_VN_CID_LEN &&
+	    !memcmp(dcid->id, qn->vn_scid, LWS_QUIC_VN_CID_LEN) &&
+	    !memcmp(scid->id, qn->vn_dcid, LWS_QUIC_VN_CID_LEN))
+		qn->vn_state = LWS_QUIC_VN_ANSWERED;
+}
+#endif
+
 static void
 lws_quic_pto_cb(lws_sorted_usec_list_t *sul)
 {
 	struct lws_quic_netconn *qn = lws_container_of(sul, struct lws_quic_netconn, pto_sul);
 	if (qn && qn->nwsi) {
 		lws_quic_sul_assert_thread(qn);
+#if defined(LWS_WITH_CLIENT)
+		if (lws_quic_server_lost_us(qn))
+			return;
+#endif
 		if (qn->pto_count < UINT8_MAX)
 			qn->pto_count++;
 		/*
-		 * However many probes go unanswered, they don't end the
+		 * However many probes go unanswered, that alone doesn't end the
 		 * connection: RFC 9002 has no limit on them, and on a short
 		 * path eight take less than ten seconds, for which a server
 		 * may pause, or a network be away, and come back.  What ends
@@ -1809,6 +1897,42 @@ lws_quic_pto_cb(lws_sorted_usec_list_t *sul)
 					      pto_delay);
 		}
 	}
+}
+
+#if defined(LWS_WITH_CLIENT)
+/* what may be a Stateless Reset came, whose token we don't know */
+static void
+lws_quic_sr_unknown(struct lws_quic_netconn *qn)
+{
+	if (qn->is_server || !qn->handshake_done || qn->sr_unknown)
+		return;
+
+	qn->sr_unknown = 1;
+
+	/*
+	 * A server answers only so many packets with one.  If ours was late to be,
+	 * the PTOs so far must not make lws_quic_server_lost_us() slow as well
+	 */
+	if (qn->pto_count && !lws_dll2_is_detached(&qn->pto_sul.list)) {
+		qn->pto_count = 0;
+		lws_quic_sul_schedule(qn, &qn->pto_sul, lws_quic_pto_cb,
+				      lws_quic_pto_base_us(qn));
+	}
+}
+#endif
+
+/* an ack-eliciting packet goes: the PTO starts again from it (RFC 9002 6.2.1) */
+static void
+lws_quic_pto_restart(struct lws_quic_netconn *qn, lws_usec_t delay)
+{
+	/*
+	 * If the server may have lost the connection, requests that keep coming
+	 * would only put off that we find out
+	 */
+	if (qn->sr_unknown && !lws_dll2_is_detached(&qn->pto_sul.list))
+		return;
+
+	lws_quic_sul_schedule(qn, &qn->pto_sul, lws_quic_pto_cb, delay);
 }
 
 /* RFC 9000 Section 17.1 */
@@ -3227,6 +3351,13 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 		 * lws_quic_client_long_hdr_foreign() and after the AEAD below
 		 */
 		nwsi = wsi;
+#if defined(LWS_WITH_CLIENT)
+		if ((p[0] & 0x80) && !(p[1] | p[2] | p[3] | p[4])) {
+			lws_quic_vn_rx(nwsi->quic.qn, &dcid, &scid);
+
+			return LWS_HPI_RET_HANDLED;
+		}
+#endif
 	} else {
 		/* Server listener: search children */
 		nwsi = lws_quic_find_child_by_dcid(wsi, &dcid);
@@ -3996,6 +4127,10 @@ tp_ok:
 				if (lws_quic_rx_is_stateless_reset(
 						nwsi->quic.qn, p, (size_t)n))
 					goto stateless_reset;
+#if defined(LWS_WITH_CLIENT)
+				if (n >= LWS_QUIC_SR_MIN)
+					lws_quic_sr_unknown(nwsi->quic.qn);
+#endif
 				lwsl_wsi_notice(wsi, "QUIC RX: Short header DCID mismatch");
 				/* Drop packet */
 				p += packet_size;
@@ -5918,9 +6053,7 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 				f->len -= send_len;
 				f->data += send_len;
 
-				/* Schedule PTO timer since we have data in-flight */
-				lws_quic_sul_schedule(qn, &qn->pto_sul,
-						      lws_quic_pto_cb, pto_delay);
+				lws_quic_pto_restart(qn, pto_delay);
 
 				break; /* We filled the MTU */
 			} else {
@@ -5933,9 +6066,7 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 				f->wire_len = 0;
 				lws_dll2_add_tail(&f->list, &qn->in_flight[level]);
 
-				/* Schedule PTO timer since we have data in-flight */
-				lws_quic_sul_schedule(qn, &qn->pto_sul,
-						      lws_quic_pto_cb, pto_delay);
+				lws_quic_pto_restart(qn, pto_delay);
 
 				if (f->pmtud_probe) {
 					/* nothing else joins it */
@@ -6475,6 +6606,10 @@ rops_tx_quic(struct lws *wsi, uint8_t *buf, size_t max,
 
 	if (wsi->quic.qn) {
 		n = lws_quic_conn_tx(wsi, buf, max, dest, first);
+#if defined(LWS_WITH_CLIENT)
+		if (!n)
+			n = lws_quic_vn_ask_tx(wsi->quic.qn, buf, max);
+#endif
 
 		/* a failed packet ends our pass, not the connection */
 		return n == LWS_TX_FAIL ? 0 : n;
@@ -6550,8 +6685,17 @@ rops_tx_quic(struct lws *wsi, uint8_t *buf, size_t max,
 static int
 rops_tx_sent_quic(struct lws *wsi, int n)
 {
-	if (wsi->quic.qn)
+	if (wsi->quic.qn) {
+#if defined(LWS_WITH_CLIENT)
+		if (wsi->quic.qn->vn_in_hand) {
+			/* sent or not: the next PTO asks again */
+			wsi->quic.qn->vn_in_hand = 0;
+
+			return n == LWS_SSL_CAPABLE_MORE_SERVICE_WRITE;
+		}
+#endif
 		return lws_quic_conn_tx_sent(wsi, n);
+	}
 
 	if (wsi->quic.tx_is_reply) {
 		struct lws_dll2 *d = lws_dll2_get_head(&wsi->quic.tx_replies);
@@ -8026,6 +8170,8 @@ lws_quic_idle_restart(struct lws_quic_netconn *qn, int tx)
 		qn->idle_tx_since_rx = 0;
 #if defined(LWS_WITH_CLIENT)
 		qn->nwsi->peer_silent = 0;
+		qn->sr_unknown = 0;
+		qn->vn_state = LWS_QUIC_VN_NONE;
 #endif
 	}
 

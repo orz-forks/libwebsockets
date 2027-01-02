@@ -1558,12 +1558,19 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 				/* the connection's first one has its wsi already */
 				if (!wsi_child &&
 				    lws_quic_peer_stream_reset_unseen(nwsi,
-						stream_id, final_size)) {
+						stream_id, app_err_code,
+						final_size)) {
 					lws_quic_enter_closing_state(nwsi,
 						LWS_QUIC_ERR_FLOW_CONTROL_ERROR,
 						type, 0);
 					return -1;
 				}
+			}
+
+			if (!wsi_child && lws_quic_closed_stream_rx(nwsi, stream_id,
+								    final_size, 1)) {
+				lws_quic_enter_closing_state(nwsi, LWS_QUIC_ERR_FLOW_CONTROL_ERROR, type, 0);
+				return -1;
 			}
 
 			if (wsi_child && wsi_child->quic.qs) {
@@ -2139,6 +2146,11 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 					/* If wsi_child is NULL, it means the stream was already closed!
 					 * We should ignore the frame! */
 					if (!wsi_child) {
+						if (lws_quic_closed_stream_rx(nwsi, stream_id,
+									      offset + len, fin)) {
+							lws_quic_enter_closing_state(nwsi, LWS_QUIC_ERR_FLOW_CONTROL_ERROR, type, 0);
+							return -1;
+						}
 						/* Skip payload */
 						pos += len;
 						ack_eliciting = 1;
@@ -2192,6 +2204,11 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 						lwsl_wsi_info(nwsi, "QUIC RX: STREAM for "
 							      "closed stream %llu",
 							      (unsigned long long)stream_id);
+						if (lws_quic_closed_stream_rx(nwsi, stream_id,
+									      offset + len, fin)) {
+							lws_quic_enter_closing_state(nwsi, LWS_QUIC_ERR_FLOW_CONTROL_ERROR, type, 0);
+							return -1;
+						}
 						pos += len;
 						ack_eliciting = 1;
 						continue;

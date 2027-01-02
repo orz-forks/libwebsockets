@@ -7278,23 +7278,145 @@ lws_quic_peer_stream_ended(struct lws *nwsi, int unidi)
 		lws_quic_queue_max_streams(nwsi, unidi);
 }
 
+/* the peer used some of its credit for what we don't keep: give it back */
+static void
+lws_quic_rx_discarded(struct lws *nwsi, uint64_t len)
+{
+	if (!len)
+		return;
+
+	nwsi->quic.qn->highest_rx_offset += len;
+	lws_wsi_tx_credit(nwsi, LWSTXCR_PEER_TO_US, (int)len);
+}
+
 int
 lws_quic_peer_stream_reset_unseen(struct lws *nwsi, uint64_t stream_id,
-				  uint64_t final_size)
+				  uint64_t app_err_code, uint64_t final_size)
 {
 	struct lws_quic_netconn *qn = nwsi->quic.qn;
+	struct lws_quic_tx_frame *f;
 
 	/* no MAX_STREAM_DATA raised the limit of a stream we never saw */
 	if (final_size > LWS_QUIC_DEFAULT_WINDOW ||
 	    qn->highest_rx_offset + final_size > qn->rx_max_data)
 		return 1;
 
-	if (final_size) {
-		qn->highest_rx_offset += final_size;
-		lws_wsi_tx_credit(nwsi, LWSTXCR_PEER_TO_US, (int)final_size);
+	lws_quic_rx_discarded(nwsi, final_size);
+	lws_quic_peer_stream_ended(nwsi, (stream_id & 2) != 0);
+
+	if (stream_id & 2)
+		return 0;
+
+	/*
+	 * Nothing will come of our side of it either.  The peer waits to hear
+	 * that, as we do in lws_quic_unended_add()
+	 */
+	f = lws_zalloc(sizeof(*f), "quic reset");
+	if (f) {
+		f->type = LWS_QUIC_FT_RESET_STREAM;
+		f->stream_id = stream_id;
+		f->offset = app_err_code;
+		lws_quic_dbg_1rtt_account(qn, f, "reset-stream");
+		lws_quic_frame_pend(qn, LWS_QUIC_LEVEL_APP, f);
+		lws_callback_on_writable(nwsi);
 	}
 
-	lws_quic_peer_stream_ended(nwsi, (stream_id & 2) != 0);
+	return 0;
+}
+
+/* the first of the unended that has this stream id or a higher one */
+static uint32_t
+lws_quic_unended_at(const struct lws_quic_netconn *qn, uint64_t stream_id)
+{
+	uint32_t lo = 0, hi = qn->unended_count;
+
+	while (lo < hi) {
+		uint32_t m = lo + ((hi - lo) / 2);
+
+		if (qn->unended[m].stream_id < stream_id)
+			lo = m + 1;
+		else
+			hi = m;
+	}
+
+	return lo;
+}
+
+static void
+lws_quic_unended_remove(struct lws_quic_netconn *qn, uint32_t n)
+{
+	qn->unended_count--;
+	memmove(&qn->unended[n], &qn->unended[n + 1],
+		(qn->unended_count - n) * sizeof(qn->unended[0]));
+}
+
+static void
+lws_quic_unended_add(struct lws *nwsi, const struct lws_quic_stream *qs)
+{
+	struct lws_quic_netconn *qn = nwsi->quic.qn;
+	uint32_t n;
+
+	/*
+	 * For one we can't keep, take it that the peer used all we let it: if
+	 * we counted less than the peer does, it would end up waiting for
+	 * credit that we think it has
+	 */
+	if (qn->unended_count == LWS_QUIC_UNENDED_MAX) {
+		lws_quic_rx_discarded(nwsi, qn->unended[0].rx_max_data -
+					    qn->unended[0].highest_rx_offset);
+		lws_quic_unended_remove(qn, 0);
+	}
+
+	if (qn->unended_count == qn->unended_alloc) {
+		uint32_t na = qn->unended_alloc ? qn->unended_alloc * 2 : 8;
+		void *nu = lws_realloc(qn->unended, na * sizeof(qn->unended[0]),
+				       "quic unended");
+
+		if (!nu) {
+			lws_quic_rx_discarded(nwsi, qs->rx_max_data -
+						    qs->highest_rx_offset);
+			return;
+		}
+		qn->unended = nu;
+		qn->unended_alloc = na;
+	}
+
+	n = lws_quic_unended_at(qn, qs->stream_id);
+	memmove(&qn->unended[n + 1], &qn->unended[n],
+		(qn->unended_count - n) * sizeof(qn->unended[0]));
+	qn->unended[n].stream_id = qs->stream_id;
+	qn->unended[n].rx_max_data = qs->rx_max_data;
+	qn->unended[n].highest_rx_offset = qs->highest_rx_offset;
+	qn->unended_count++;
+}
+
+int
+lws_quic_closed_stream_rx(struct lws *nwsi, uint64_t stream_id, uint64_t end,
+			  int final)
+{
+	struct lws_quic_netconn *qn = nwsi->quic.qn;
+	uint32_t n = lws_quic_unended_at(qn, stream_id);
+	struct lws_quic_unended *u;
+
+	if (n == qn->unended_count || qn->unended[n].stream_id != stream_id)
+		/* the peer has ended it: this was sent, or came, twice */
+		return 0;
+
+	u = &qn->unended[n];
+
+	if (end > u->highest_rx_offset) {
+		uint64_t more = end - u->highest_rx_offset;
+
+		if (end > u->rx_max_data ||
+		    qn->highest_rx_offset + more > qn->rx_max_data)
+			return 1;
+
+		u->highest_rx_offset = end;
+		lws_quic_rx_discarded(nwsi, more);
+	}
+
+	if (final)
+		lws_quic_unended_remove(qn, n);
 
 	return 0;
 }
@@ -7328,45 +7450,18 @@ lws_quic_stream_cleanup(struct lws *wsi)
 	 * Give the connection-level flow control window back whatever this
 	 * stream took from it that the application never consumed (the
 	 * credit-back in rops_tx_credit_quic() only happens on delivery):
-	 * data still buffered here, data dropped because the app refused it
-	 * (lws_quic_stream_close_later()), and, for a stream we abandon with
-	 * STOP_SENDING, whatever the peer may still legitimately send or claim
-	 * as the final size in its RESET_STREAM, which is bounded by the
-	 * stream's advertised limit.  Without this each abandoned stream permanently
-	 * eats its unread bytes out of the 1MB connection window, and after
-	 * a few of them the peer is flow-control blocked on every later
-	 * stream of the connection, which then look like silent hangs.
+	 * data still buffered here, or dropped because the app refused it
+	 * (lws_quic_stream_close_later()).  Without this each abandoned stream
+	 * permanently eats its unread bytes out of the 1MB connection window,
+	 * and after a few of them the peer is flow-control blocked on every
+	 * later stream of the connection, which then look like silent hangs.
+	 * What the peer still sends of it, lws_quic_closed_stream_rx() does.
 	 */
-	if (nwsi && nwsi != wsi && qn) {
-		uint64_t bound = wsi->quic.qs->fin_received ?
-					wsi->quic.qs->highest_rx_offset :
-					wsi->quic.qs->rx_max_data;
-
-		/*
-		 * If we are abandoning the stream before its FIN, the peer
-		 * will still count everything it had in flight for it, and
-		 * the final size in its RESET_STREAM, against the connection
-		 * window: but those arrive for a stream we no longer know and
-		 * are dropped.  Pre-account the most it can legally claim now,
-		 * so our view of what the peer has used doesn't fall behind
-		 * the peer's own and leave us thinking it has plenty of window
-		 * left while it sits DATA_BLOCKED and never gets a MAX_DATA.
-		 * The credit-back below covers the same amount, so this can't
-		 * push highest_rx_offset over rx_max_data.
-		 */
-		if (bound > wsi->quic.qs->highest_rx_offset)
-			qn->highest_rx_offset += bound -
-						 wsi->quic.qs->highest_rx_offset;
-
-		if (bound > wsi->quic.qs->rx_credited) {
-			uint64_t back = bound - wsi->quic.qs->rx_credited;
-
-			if (back > (uint64_t)INT32_MAX)
-				back = INT32_MAX;
-			wsi->quic.qs->rx_credited = bound;
-			lws_wsi_tx_credit(nwsi, LWSTXCR_PEER_TO_US, (int)back);
-		}
-	}
+	if (nwsi && nwsi != wsi && qn &&
+	    wsi->quic.qs->highest_rx_offset > wsi->quic.qs->rx_credited)
+		lws_wsi_tx_credit(nwsi, LWSTXCR_PEER_TO_US,
+				  (int)(wsi->quic.qs->highest_rx_offset -
+					wsi->quic.qs->rx_credited));
 
 	/* 2. Purge pending and in-flight TX frames for this stream from parent network connection */
 	if (qn) {
@@ -7481,6 +7576,8 @@ lws_quic_stream_cleanup(struct lws *wsi)
 		 */
 		if (stop_peer) {
 			struct lws_quic_tx_frame *f_stop = lws_zalloc(sizeof(*f_stop), "quic stop_sending");
+
+			lws_quic_unended_add(nwsi, wsi->quic.qs);
 			if (f_stop) {
 				f_stop->type = LWS_QUIC_FT_STOP_SENDING;
 				f_stop->stream_id = sid;
@@ -7971,6 +8068,8 @@ lws_quic_netconn_destroy(struct lws_quic_netconn **pqn)
 		lws_dll2_remove(&el->list);
 		lws_free(el);
 	}
+
+	lws_free_set_NULL(qn->unended);
 
 	if (qn->cc_state)
 		lws_free_set_NULL(qn->cc_state);

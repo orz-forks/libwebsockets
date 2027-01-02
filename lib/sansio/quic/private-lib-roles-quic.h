@@ -460,6 +460,23 @@ struct lws_quic_early_limit {
 	uint64_t		limit;
 };
 
+/*
+ * A stream we closed before the peer ended its side.  What the peer sent
+ * before it heard of that, and the final size it ends the stream with, still
+ * count against the connection's limit (RFC 9000 3.5, 4.5)
+ */
+struct lws_quic_unended {
+	uint64_t		stream_id;
+	uint64_t		rx_max_data;
+	uint64_t		highest_rx_offset;
+};
+
+/*
+ * It takes the peer a round trip to end these, so a connection only has as many
+ * if the peer leaves them as they are
+ */
+#define LWS_QUIC_UNENDED_MAX	1024
+
 struct lws_quic_stream {
 	struct lws		*wsi; /* The child WSI representing this stream */
 	uint64_t		stream_id;
@@ -681,6 +698,9 @@ struct lws_quic_netconn {
 	struct lws_quic_idtr	peer_opened[2];
 	/* struct lws_quic_early_limit, at most one for each it may open */
 	lws_dll2_owner_t	early_limits;
+	struct lws_quic_unended	*unended; /* in the order of their ids */
+	uint32_t		unended_count;
+	uint32_t		unended_alloc;
 
 	/* Frames waiting to be bundled into outgoing packets */
 	lws_dll2_owner_t	pending_tx[LWS_QUIC_LEVEL_COUNT];
@@ -1300,7 +1320,15 @@ lws_quic_frame_pend_first(struct lws_quic_netconn *qn, int level,
  */
 int
 lws_quic_peer_stream_reset_unseen(struct lws *nwsi, uint64_t stream_id,
-				  uint64_t final_size);
+				  uint64_t app_err_code, uint64_t final_size);
+
+/*
+ * The peer sent up to offset end of a stream that we have no wsi for any more,
+ * and if final, that is all of it.  Nonzero if it is past what we let it send.
+ */
+int
+lws_quic_closed_stream_rx(struct lws *nwsi, uint64_t stream_id, uint64_t end,
+			  int final);
 
 /* tell the peer the stream limit _local we will give it now */
 void

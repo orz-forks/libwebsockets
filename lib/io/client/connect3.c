@@ -927,7 +927,11 @@ lws_client_connect_3_connect(struct lws *wsi, const char *ads,
 
 			default:
 				if (!real_errno)
+#if defined(WIN32)
+					real_errno = lws_plat_connect_failure(check_fd);
+#else
 					real_errno = LWS_ERRNO;
+#endif
 				lws_snprintf(dcce, sizeof(dcce), "conn fail: %s",
 					     lws_errno_describe(real_errno, t16, sizeof(t16)));
 				cce = dcce;
@@ -1552,6 +1556,18 @@ ads_known:
 			errno_copy = 999;
 #endif
 
+#if defined(WIN32)
+		/*
+		 * winsock says the same of one that failed at once, eg, as
+		 * there is no route, and of one that is ongoing
+		 */
+		if (errno_copy == LWS_EWOULDBLOCK) {
+			m = lws_plat_check_connection_error(wsi);
+			if (m)
+				errno_copy = m;
+		}
+#endif
+
 		lwsl_wsi_debug(wsi, "connect: fd %d, %s",
 				wsi->io->desc.sockfd,
 				lws_errno_describe(errno_copy, t16, sizeof(t16)));
@@ -1608,9 +1624,6 @@ ads_known:
 		}
 
 #if defined(WIN32)
-		if (lws_plat_check_connection_error(wsi))
-			goto try_next_dns_result_fds;
-
 		if (errno_copy == WSAEISCONN)
 			goto conn_good;
 #endif

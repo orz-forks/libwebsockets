@@ -165,8 +165,13 @@ lws_plat_set_socket_options_ip(lws_sockfd_type fd, uint8_t pri, int lws_flags);
 int
 lws_plat_set_socket_dontfrag(lws_sockfd_type fd, int af);
 
+#if defined(WIN32)
 int
 lws_plat_check_connection_error(struct lws *wsi);
+
+int
+lws_plat_connect_failure(lws_sockfd_type fd);
+#endif
 
 int LWS_WARN_UNUSED_RESULT
 lws_change_pollfd(struct lws *wsi, int _and, int _or);

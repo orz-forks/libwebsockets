@@ -373,29 +373,58 @@ lws_plat_delete_socket_from_fds(struct lws_context *context,
 }
 
 
+/*
+ * Why the connect on fd failed, once select() says that it did.  0 if winsock
+ * doesn't know.
+ *
+ * Don't ask for SO_ERROR instead: just after a connect is over, winsock keeps
+ * us until the next tick of the system clock, up to 16ms, to answer it, and the
+ * event loop with us.  A network event tells it at once, also one from before
+ * we asked for it.
+ */
+
+int
+lws_plat_connect_failure(lws_sockfd_type fd)
+{
+	WSANETWORKEVENTS ne;
+	WSAEVENT ev = WSACreateEvent();
+	int en = 0;
+
+	if (ev == WSA_INVALID_EVENT)
+		return LWS_ERRNO;
+
+	if (WSAEventSelect(fd, ev, FD_CONNECT) ||
+	    WSAEnumNetworkEvents(fd, NULL, &ne))
+		en = LWS_ERRNO;
+	else
+		if (ne.lNetworkEvents & FD_CONNECT)
+			en = ne.iErrorCode[FD_CONNECT_BIT];
+
+	WSAEventSelect(fd, NULL, 0);
+	WSACloseEvent(ev);
+
+	return en;
+}
+
+/*
+ * Nonzero if the connect just made on the wsi's socket is over already, and
+ * failed, as one to an address without a route does: the reason, like errno.
+ */
+
 int
 lws_plat_check_connection_error(struct lws *wsi)
 {
 	struct timeval tv = { 0, 0 };
 	fd_set except_set;
 
-	/*
-	 * Don't ask for SO_ERROR here: if the connect is over by now, as one
-	 * to this same machine or to an address without a route is, winsock
-	 * keeps us until the next tick of the system clock, up to 16ms, to
-	 * answer it.  select() knows at once.
-	 */
-
 	FD_ZERO(&except_set);
 	FD_SET(wsi->io->desc.sockfd, &except_set);
 
 	if (select((int)wsi->io->desc.sockfd + 1, NULL, NULL, &except_set,
-		   &tv) > 0) {
-		lwsl_debug("Connect failed\n");
-		return 1;
-	}
+		   &tv) <= 0)
+		return 0;
 
-	return 0;
+	return lws_plat_connect_failure(wsi->io->desc.sockfd);
 }
 
 int
